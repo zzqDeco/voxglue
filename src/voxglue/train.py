@@ -25,6 +25,7 @@ from voxglue.datasets import (
     scan_multitrack_directory,
 )
 from voxglue.degradation import DryVocalDegrader
+from voxglue.dfnet3_enhancer import prepare_dfnet3_stems_for_directory
 from voxglue.dsp import DiffVoxConsole
 from voxglue.export import export_pack
 from voxglue.features import VoxGlueFeatureExtractor
@@ -54,6 +55,13 @@ def _atomic_torch_save(payload: dict[str, Any], path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     torch.save(payload, tmp)
+    tmp.replace(path)
+
+
+def _atomic_write_text(text: str, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
     tmp.replace(path)
 
 
@@ -147,7 +155,19 @@ def run_training(args: argparse.Namespace) -> None:
     else:
         wav_root = data_dir
 
-    train_tracks, val_tracks = scan_multitrack_directory(wav_root, target_sr=cfg.audio.sample_rate_hz)
+    if cfg.training.vocal_profile == "dfnet3" and args.prepare_dfnet3:
+        prepare_dfnet3_stems_for_directory(
+            wav_root=wav_root,
+            cache_dir=Path(args.cache_dir),
+            device="cpu",
+            num_threads=max(1, args.num_workers),
+        )
+
+    train_tracks, val_tracks = scan_multitrack_directory(
+        wav_root,
+        target_sr=cfg.audio.sample_rate_hz,
+        vocal_profile=cfg.training.vocal_profile,
+    )
 
     avail_ram_gb = available_host_ram_gb()
     want_preload = (args.preload_ram == "on") or (args.preload_ram == "auto" and avail_ram_gb >= 32.0)
@@ -167,8 +187,9 @@ def run_training(args: argparse.Namespace) -> None:
     # When preloaded in main-process RAM, num_workers=0 avoids 200+ MB/batch IPC copies & /dev/shm exhaustion
     effective_workers = 0 if ram_cache else args.num_workers
     print(
-        f"[voxglue.train] device={device} amp={use_amp} batch={cfg.training.batch_size} "
-        f"workers={effective_workers} ram_cache={len(ram_cache)} "
+        f"[voxglue.train] pack={cfg.pack_id} profile={cfg.training.vocal_profile} "
+        f"bgm_aug_db={cfg.training.bgm_gain_aug_db:.1f} device={device} amp={use_amp} "
+        f"batch={cfg.training.batch_size} workers={effective_workers} ram_cache={len(ram_cache)} "
         f"train_tracks={len(train_tracks)} val_tracks={len(val_tracks)}"
     )
 
@@ -208,7 +229,10 @@ def run_training(args: argparse.Namespace) -> None:
     val_loader = DataLoader(val_ds, shuffle=False, **loader_kwargs)
 
     extractor = VoxGlueFeatureExtractor(cfg.audio).to(device)
-    degrader = DryVocalDegrader(sample_rate_hz=cfg.audio.sample_rate_hz).to(device)
+    degrader = DryVocalDegrader(
+        sample_rate_hz=cfg.audio.sample_rate_hz,
+        profile=cfg.training.vocal_profile,
+    ).to(device)
     model = VoxGlueNet(cfg).to(device)
     console = DiffVoxConsole(cfg).to(device)
     criterion = VoxGlueLoss(cfg.training.loss_weights, sample_rate_hz=cfg.audio.sample_rate_hz).to(device)
@@ -251,6 +275,9 @@ def run_training(args: argparse.Namespace) -> None:
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp) if device.type == "cuda" else None
     amp_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
     exported_best_once = False
+    epochs_ran_this_call = 0
+    stopped_early = False
+    bgm_aug_span = float(cfg.training.bgm_gain_aug_db)
 
     for epoch in range(start_epoch, cfg.training.epochs + 1):
         t0 = time.perf_counter()
@@ -266,6 +293,14 @@ def run_training(args: argparse.Namespace) -> None:
             mix_target = batch["mix_stereo"].to(device, non_blocking=True)
             ref_vocal = batch["ref_vocal_mono"].to(device, non_blocking=True)
             has_ref = batch["has_ref"].to(device, non_blocking=True)
+
+            # Symmetric input-only BGM loudness augmentation (±span dB): teaches bgm_gain_db
+            # to normalize arbitrary accompaniment loudnesses without corrupting studio mix balance.
+            if bgm_aug_span > 0.0:
+                bgm_db = torch.empty(
+                    bgm_stereo.shape[0], 1, 1, device=device, dtype=bgm_stereo.dtype
+                ).uniform_(-bgm_aug_span, bgm_aug_span)
+                bgm_stereo = bgm_stereo * torch.pow(10.0, bgm_db / 20.0)
 
             vocal_dry = degrader(vocal_clean_mono)
             features = extractor.extract(vocal_dry, bgm_stereo, ref_vocal, has_ref)
@@ -327,12 +362,16 @@ def run_training(args: argparse.Namespace) -> None:
         scheduler.step()
         train_avg = {k: v / max(1, n_steps) for k, v in train_totals.items()}
 
-        # Validation pass
+        # Deterministic validation pass (seeded RNG so val_loss is noise-free across epochs)
         model.eval()
         val_totals: dict[str, float] = {}
         val_steps = 0
         saved_preview = False
-        with torch.no_grad():
+        rng_devices = [device] if device.type == "cuda" else []
+        with torch.random.fork_rng(devices=rng_devices), torch.no_grad():
+            torch.manual_seed(20261224)
+            if device.type == "cuda":
+                torch.cuda.manual_seed_all(20261224)
             for batch in val_loader:
                 vocal_clean_mono = batch["vocal_mono"].to(device, non_blocking=True)
                 vocal_target_stereo = batch["vocal_stereo"].to(device, non_blocking=True)
@@ -384,11 +423,12 @@ def run_training(args: argparse.Namespace) -> None:
             "lr": float(scheduler.get_last_lr()[0]),
             "elapsed_sec": round(elapsed, 2),
             "batch_size": cfg.training.batch_size,
+            "vocal_profile": cfg.training.vocal_profile,
             "train": train_avg,
             "val": val_avg,
         }
         history.append(record)
-        (save_dir / "history.json").write_text(json.dumps(history, indent=2) + "\n", encoding="utf-8")
+        _atomic_write_text(json.dumps(history, indent=2) + "\n", save_dir / "history.json")
 
         val_loss = val_avg.get("loss", math.inf)
         is_best = val_loss < best_val_loss
@@ -404,9 +444,16 @@ def run_training(args: argparse.Namespace) -> None:
             "config": cfg.to_dict(),
             "history": history,
         }
-        # Fast NVMe write every epoch; sync latest.pt to Drive every 5 epochs or on final epoch
+        epochs_ran_this_call += 1
+        reached_chunk_stop = (
+            args.stop_after_epochs is not None
+            and epochs_ran_this_call >= args.stop_after_epochs
+            and epoch < cfg.training.epochs
+        )
+
+        # Fast NVMe write every epoch; sync latest.pt to Drive every 5 epochs, on chunk stop, or final epoch
         _atomic_torch_save(ckpt_payload, local_latest)
-        if local_latest != drive_latest and (epoch % 5 == 0 or epoch == cfg.training.epochs):
+        if local_latest != drive_latest and (epoch % 5 == 0 or epoch == cfg.training.epochs or reached_chunk_stop):
             _atomic_copy(local_latest, drive_latest)
 
         if is_best:
@@ -423,11 +470,20 @@ def run_training(args: argparse.Namespace) -> None:
 
         print(
             f"[epoch {epoch:03d}] {elapsed:.1f}s | train={train_avg.get('loss', 0):.4f} "
-            f"| val={val_loss:.4f} {'(*best*)' if is_best else ''}"
+            f"| val={val_loss:.4f} {'(*best*)' if is_best else ''}",
+            flush=True,
         )
+        if reached_chunk_stop:
+            stopped_early = True
+            print(
+                f"[voxglue.train] pausing cleanly after {epochs_ran_this_call} epoch(s) "
+                f"(--stop-after-epochs={args.stop_after_epochs}); resume from epoch {epoch + 1}.",
+                flush=True,
+            )
+            break
 
-    # Always export the final best checkpoint to ONNX at the end of training
-    if args.export_on_finish:
+    # Always export the final best checkpoint to ONNX at the end of full training
+    if args.export_on_finish and not stopped_early:
         best_path = save_dir / "best.pt"
         if best_path.is_file():
             try:
@@ -451,6 +507,9 @@ def main() -> None:
     parser.add_argument("--amp", action="store_true")
     parser.add_argument("--auto-batch", action="store_true")
     parser.add_argument("--preload-ram", type=str, default="auto", choices=["auto", "on", "off"])
+    parser.add_argument("--prepare-dfnet3", action="store_true")
+    parser.add_argument("--cache-dir", type=str, default="/content/voxglue_cache")
+    parser.add_argument("--stop-after-epochs", type=int, default=None)
     parser.add_argument("--download", action="store_true")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--export-on-finish", action="store_true")

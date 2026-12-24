@@ -114,6 +114,8 @@ class LossWeights:
 
 @dataclass
 class TrainingConfig:
+    vocal_profile: str = "general"  # "general" | "dfnet3"
+    bgm_gain_aug_db: float = 0.0
     batch_size: int = 12
     lr: float = 3.0e-4
     weight_decay: float = 1.0e-4
@@ -171,6 +173,7 @@ class VoxGlueConfig:
             "schemaVersion": 1,
             "packId": self.pack_id,
             "version": self.version,
+            "vocalProfile": self.training.vocal_profile,
             "sampleRateHz": self.audio.sample_rate_hz,
             "nFft": self.audio.n_fft,
             "hopLength": self.audio.hop_length,

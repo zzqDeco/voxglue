@@ -13,6 +13,15 @@ import torch
 
 from voxglue.config import VoxGlueConfig
 from voxglue.datasets import CachedTrack, TrackEntry, VoxGlueMultitrackDataset, compute_active_starts
+from voxglue.degradation import DryVocalDegrader
+from voxglue.dfnet3_enhancer import (
+    DF3_FFT_SIZE,
+    build_vorbis_window,
+    extract_df3_features,
+    simulate_pre_dfnet3_capture,
+    vorbis_istft_synthesize,
+    vorbis_stft_analyze,
+)
 from voxglue.dsp import DiffVoxConsole
 from voxglue.export import export_pack
 from voxglue.features import VoxGlueFeatureExtractor
@@ -194,6 +203,77 @@ def test_ram_cache_dataset_slicing() -> None:
     assert float(sample["has_ref"].item()) == 1.0
 
 
+def test_dfnet3_vorbis_roundtrip_and_profile_config() -> None:
+    # 1. Exact Vorbis 960/480 STFT -> iSTFT round-trip (< 1e-5 error)
+    window = build_vorbis_window(DF3_FFT_SIZE)
+    sig = torch.randn(48_000) * 0.25
+    spec = vorbis_stft_analyze(sig, window)
+    recon = vorbis_istft_synthesize(spec, window, sig.shape[0])
+    max_err = float((sig - recon).abs().max().item())
+    assert max_err < 1e-5, f"Vorbis STFT round-trip error too large: {max_err}"
+
+    # Feature extractor shape check
+    feat_erb, feat_spec = extract_df3_features(spec)
+    assert feat_erb.shape == (1, 1, spec.shape[0] + 2, 32)
+    assert feat_spec.shape == (1, 2, spec.shape[0] + 6, 96)
+    assert torch.isfinite(feat_erb).all() and torch.isfinite(feat_spec).all()
+
+    # Pre-DFNet3 capture simulation finite & bounded
+    bgm = torch.randn(48_000) * 0.15
+    cap = simulate_pre_dfnet3_capture(sig, bgm, 48_000, seed=1234)
+    assert cap.shape == sig.shape and torch.isfinite(cap).all() and float(cap.abs().max()) <= 0.99
+
+    # Atomic WAV write to .tmp suffix requires explicit format="WAV" (run when soundfile is installed)
+    try:
+        import numpy as np
+        import soundfile as sf
+    except ImportError:
+        sf = None
+    if sf is not None:
+        with tempfile.TemporaryDirectory(prefix="voxglue-wav-tmp-") as tmp_wav_dir:
+            tmp_wav = Path(tmp_wav_dir) / ".vocals_dfnet3.wav.tmp"
+            out_wav = Path(tmp_wav_dir) / "vocals_dfnet3.wav"
+            arr = cap.numpy()
+            sf.write(str(tmp_wav), np.stack([arr, arr], axis=1), 48_000, subtype="FLOAT", format="WAV")
+            tmp_wav.replace(out_wav)
+            info = sf.info(str(out_wav))
+            assert info.samplerate == 48_000 and info.channels == 2 and info.frames == 48_000
+
+    # 2. DryVocalDegrader dfnet3 profile (no room reverb tail) & deterministic seeded repeatability
+    deg = DryVocalDegrader(sample_rate_hz=48_000, profile="dfnet3")
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(20261224)
+        out1 = deg(sig.unsqueeze(0))
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(20261224)
+        out2 = deg(sig.unsqueeze(0))
+    assert torch.allclose(out1, out2, atol=1e-6)
+
+    # 3. DFNet3 profile YAML & ONNX manifest validation
+    cfg_path = Path(__file__).resolve().parents[1] / "configs" / "voxglue_dfnet3_v1.yaml"
+    cfg = VoxGlueConfig.from_yaml(cfg_path)
+    assert cfg.pack_id == "mix-voxglue-dfnet3-v1"
+    assert cfg.training.vocal_profile == "dfnet3"
+    assert cfg.training.bgm_gain_aug_db == 3.0
+
+    model = VoxGlueNet(cfg)
+    with tempfile.TemporaryDirectory(prefix="voxglue-df3-export-") as tmp:
+        pack_dir = export_pack(model, cfg, out_dir=tmp, fmt="onnx")
+        runtime_cfg = json.loads((pack_dir / "voxglue_config.json").read_text(encoding="utf-8"))
+        assert runtime_cfg["packId"] == "mix-voxglue-dfnet3-v1"
+        assert runtime_cfg["vocalProfile"] == "dfnet3"
+        manifest_path = pack_dir / "model-manifest.json"
+        singee_manifest_cli = Path("/Users/zhaoziqian/singee/ops/manifest.py")
+        if singee_manifest_cli.is_file():
+            res = subprocess.run(
+                [sys.executable, str(singee_manifest_cli), "verify-model-manifest", "--manifest", str(manifest_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert res.returncode == 0, f"Singee manifest check failed: {res.stdout}\n{res.stderr}"
+
+
 if __name__ == "__main__":
     test_feature_extractor_shapes_and_ref_mask()
     print("[PASS] test_feature_extractor_shapes_and_ref_mask")
@@ -205,6 +285,8 @@ if __name__ == "__main__":
     print("[PASS] test_fused_mid_side_stft_exact_equivalence")
     test_ram_cache_dataset_slicing()
     print("[PASS] test_ram_cache_dataset_slicing")
+    test_dfnet3_vorbis_roundtrip_and_profile_config()
+    print("[PASS] test_dfnet3_vorbis_roundtrip_and_profile_config")
     test_onnx_export_and_manifest_schema()
     print("[PASS] test_onnx_export_and_manifest_schema")
     print("ALL VOXGLUE SMOKE TESTS PASSED")
