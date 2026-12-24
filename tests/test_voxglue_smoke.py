@@ -12,10 +12,11 @@ from pathlib import Path
 import torch
 
 from voxglue.config import VoxGlueConfig
+from voxglue.datasets import CachedTrack, TrackEntry, VoxGlueMultitrackDataset, compute_active_starts
 from voxglue.dsp import DiffVoxConsole
 from voxglue.export import export_pack
 from voxglue.features import VoxGlueFeatureExtractor
-from voxglue.losses import VoxGlueLoss
+from voxglue.losses import MultiResolutionSTFTLoss, VoxGlueLoss
 from voxglue.model import VoxGlueNet
 
 
@@ -129,6 +130,70 @@ def test_onnx_export_and_manifest_schema() -> None:
             assert res.returncode == 0, f"Singee manifest check failed: {res.stdout}\n{res.stderr}"
 
 
+def test_fused_mid_side_stft_exact_equivalence() -> None:
+    mr = MultiResolutionSTFTLoss()
+    pred = torch.randn(2, 2, 24_000) * 0.1
+    tgt = torch.randn(2, 2, 24_000) * 0.1
+    mix_fused, ms_fused = mr.forward_stereo_and_mid_side(pred, tgt)
+
+    mix_ref = mr(pred, tgt)
+    p_mid = 0.5 * (pred[:, 0, :] + pred[:, 1, :])
+    p_side = 0.5 * (pred[:, 0, :] - pred[:, 1, :])
+    t_mid = 0.5 * (tgt[:, 0, :] + tgt[:, 1, :])
+    t_side = 0.5 * (tgt[:, 0, :] - tgt[:, 1, :])
+    ms_ref = 0.5 * (mr(p_mid, t_mid) + mr(p_side, t_side))
+
+    assert abs(float(mix_fused - mix_ref)) < 1e-5, f"mix mismatch: {mix_fused} vs {mix_ref}"
+    assert abs(float(ms_fused - ms_ref)) < 1e-5, f"ms mismatch: {ms_fused} vs {ms_ref}"
+
+
+def test_ram_cache_dataset_slicing() -> None:
+    sr = 48_000
+    chunk = sr * 2  # 2s chunk for fast CPU check
+    total = sr * 12  # 12s synthetic track
+    v_mono = torch.randn(total) * 0.1
+    v_st = torch.stack([v_mono, v_mono], dim=0)
+    b_st = torch.randn(2, total) * 0.1
+    m_st = v_st + b_st
+    starts = compute_active_starts(v_mono, sr, chunk, min_vocal_rms=1e-3)
+    assert len(starts) >= 8
+
+    entry = TrackEntry(
+        track_id="train/synth_01",
+        split="train",
+        vocal_path=Path("/nonexistent/vocals.wav"),
+        bgm_path=Path("/nonexistent/accompaniment.wav"),
+        mix_path=Path("/nonexistent/mixture.wav"),
+        num_frames=total,
+        sample_rate_hz=sr,
+    )
+    cache = {
+        entry.track_id: CachedTrack(
+            vocal_mono=v_mono.to(torch.float16),
+            vocal_stereo=v_st.to(torch.float16),
+            bgm_stereo=b_st.to(torch.float16),
+            mix_stereo=m_st.to(torch.float16),
+            active_starts=starts,
+        )
+    }
+    ds = VoxGlueMultitrackDataset(
+        [entry],
+        target_sr=sr,
+        chunk_samples=chunk,
+        chunks_per_track=4,
+        ref_dropout_prob=0.0,
+        min_ref_separation_sec=4.0,
+        deterministic=True,
+        ram_cache=cache,
+    )
+    sample = ds[0]
+    assert sample["vocal_mono"].shape == (chunk,)
+    assert sample["bgm_stereo"].shape == (2, chunk)
+    assert sample["mix_stereo"].shape == (2, chunk)
+    assert sample["ref_vocal_mono"].shape == (chunk,)
+    assert float(sample["has_ref"].item()) == 1.0
+
+
 if __name__ == "__main__":
     test_feature_extractor_shapes_and_ref_mask()
     print("[PASS] test_feature_extractor_shapes_and_ref_mask")
@@ -136,6 +201,10 @@ if __name__ == "__main__":
     print("[PASS] test_model_param_count_and_bounds")
     test_diff_console_forward_and_backward_cpu()
     print("[PASS] test_diff_console_forward_and_backward_cpu")
+    test_fused_mid_side_stft_exact_equivalence()
+    print("[PASS] test_fused_mid_side_stft_exact_equivalence")
+    test_ram_cache_dataset_slicing()
+    print("[PASS] test_ram_cache_dataset_slicing")
     test_onnx_export_and_manifest_schema()
     print("[PASS] test_onnx_export_and_manifest_schema")
     print("ALL VOXGLUE SMOKE TESTS PASSED")

@@ -46,6 +46,27 @@ def build_log_freq_basis(
     return basis
 
 
+def build_min_phase_bases(
+    sample_rate_hz: int,
+    n_fft: int,
+    centers_hz: list[float] | tuple[float, ...],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Precomputes linear minimum-phase cepstral basis `(real_basis, imag_basis)` of shape `(K, n_freqs)`.
+
+    Because `rfft(irfft(log_mag) * lifter)` is strictly linear in frequency, projecting `band_gains_db`
+    directly against `(real_basis, imag_basis)` produces the exact minimum-phase log-magnitude and
+    phase response with zero runtime cepstral FFT calls.
+    """
+    mag_basis = build_log_freq_basis(sample_rate_hz, n_fft, centers_hz) * LOG10_OVER_20
+    lifter = torch.zeros(n_fft, dtype=torch.float32)
+    lifter[0] = 1.0
+    lifter[1 : n_fft // 2] = 2.0
+    lifter[n_fft // 2] = 1.0
+    cep = torch.fft.irfft(mag_basis.float(), n=n_fft, dim=-1)
+    min_p = torch.fft.rfft(cep * lifter, n=n_fft, dim=-1)
+    return min_p.real.float().contiguous(), min_p.imag.float().contiguous()
+
+
 def _smooth_conv_len(min_len: int) -> int:
     """Rounds FFT length up to a smooth multiple of 65536 (fast in cuFFT and PocketFFT)."""
     if min_len <= 4096:
@@ -92,23 +113,12 @@ class DiffVoxConsole(nn.Module):
         self.env_hop = max(1, sr // 100)  # 10 ms RMS envelope frames
 
         self.register_buffer("window", torch.hann_window(n_fft), persistent=False)
-        self.register_buffer(
-            "vocal_eq_basis",
-            build_log_freq_basis(sr, n_fft, self.cfg.bands.vocal_eq_centers_hz),
-            persistent=False,
-        )
-        self.register_buffer(
-            "bgm_cut_basis",
-            build_log_freq_basis(sr, n_fft, self.cfg.bands.bgm_mid_cut_centers_hz),
-            persistent=False,
-        )
-
-        # Minimum-phase cepstral lifting mask of length `n_fft`
-        lifter = torch.zeros(n_fft, dtype=torch.float32)
-        lifter[0] = 1.0
-        lifter[1 : n_fft // 2] = 2.0
-        lifter[n_fft // 2] = 1.0
-        self.register_buffer("min_phase_lifter", lifter, persistent=False)
+        v_real, v_imag = build_min_phase_bases(sr, n_fft, self.cfg.bands.vocal_eq_centers_hz)
+        b_real, b_imag = build_min_phase_bases(sr, n_fft, self.cfg.bands.bgm_mid_cut_centers_hz)
+        self.register_buffer("vocal_eq_real_basis", v_real, persistent=False)
+        self.register_buffer("vocal_eq_imag_basis", v_imag, persistent=False)
+        self.register_buffer("bgm_cut_real_basis", b_real, persistent=False)
+        self.register_buffer("bgm_cut_imag_basis", b_imag, persistent=False)
 
         # Fixed decorrelated stereo reverb noise carriers (deterministic across runs)
         ir_len = max(512, int(round(reverb_ir_sec * sr)))
@@ -154,13 +164,15 @@ class DiffVoxConsole(nn.Module):
             er_ir[1, idx] = g
         self.register_buffer("er_ir", er_ir, persistent=False)
 
-    def _apply_min_phase_stft_eq(
+    def _apply_min_phase_band_eq(
         self,
         mono: torch.Tensor,
-        gain_db_frames: torch.Tensor,
+        band_gains_db: torch.Tensor,
+        real_basis: torch.Tensor,
+        imag_basis: torch.Tensor,
     ) -> torch.Tensor:
-        """Applies time-varying minimum-phase EQ `gain_db_frames (B, n_freqs, T_eq)` to `mono (B, N)`."""
-        bsz, n_samples = mono.shape
+        """Applies time-varying minimum-phase EQ from band gains `(B, T_eq, K)` to `mono (B, N)`."""
+        _, n_samples = mono.shape
         win = self.window.to(device=mono.device, dtype=mono.dtype)
         spec = torch.stft(
             mono,
@@ -173,18 +185,17 @@ class DiffVoxConsole(nn.Module):
         )  # (B, F, T_stft)
         t_stft = spec.shape[-1]
 
-        # Align gain curve along time axis
-        gain_db = F.interpolate(
-            gain_db_frames, size=t_stft, mode="linear", align_corners=True
-        ).clamp(-12.0, 12.0)  # (B, F, T_stft)
+        # Interpolate compact band curves (B, K, T_eq) -> (B, K, T_stft) then project via matmul
+        gains_t = F.interpolate(
+            band_gains_db.transpose(1, 2), size=t_stft, mode="linear", align_corners=True
+        ).transpose(1, 2)  # (B, T_stft, K)
 
-        # Cepstral minimum-phase reconstruction (zero pre-ringing)
-        log_mag = (gain_db * LOG10_OVER_20).transpose(1, 2)  # (B, T_stft, F)
-        cep = torch.fft.irfft(log_mag.float(), n=self.n_fft, dim=-1)
-        lifter = self.min_phase_lifter.to(device=mono.device, dtype=torch.float32)
-        min_phase = torch.fft.rfft(cep * lifter, n=self.n_fft, dim=-1)
-        mag = torch.exp(min_phase.real.clamp(-6.0, 6.0))
-        phase = min_phase.imag
+        rb = real_basis.to(device=mono.device, dtype=torch.float32)
+        ib = imag_basis.to(device=mono.device, dtype=torch.float32)
+        g_fp32 = gains_t.float()
+        log_mag = torch.matmul(g_fp32, rb).clamp(-6.0, 6.0)  # (B, T_stft, F)
+        phase = torch.matmul(g_fp32, ib)
+        mag = torch.exp(log_mag)
         h_complex = torch.complex(mag * torch.cos(phase), mag * torch.sin(phase))
         h_complex = h_complex.transpose(1, 2).to(dtype=spec.dtype)
 
@@ -352,10 +363,13 @@ class DiffVoxConsole(nn.Module):
 
         params = decode_global_params(global_params)
 
-        # 1. 12-band dynamic minimum-phase vocal EQ
-        v_basis = self.vocal_eq_basis.to(device=device, dtype=dtype)  # (12, F)
-        v_eq_freqs = torch.matmul(vocal_eq_db, v_basis).transpose(1, 2)  # (B, F, T_eq)
-        vocal_eq = self._apply_min_phase_stft_eq(vocal_dry_mono, v_eq_freqs)
+        # 1. 12-band dynamic minimum-phase vocal EQ (zero runtime cepstral FFTs)
+        vocal_eq = self._apply_min_phase_band_eq(
+            vocal_dry_mono,
+            vocal_eq_db,
+            self.vocal_eq_real_basis,
+            self.vocal_eq_imag_basis,
+        )
 
         # 2. 50 Hz vocal rider + soft-knee optical compressor
         rider_audio = F.interpolate(
@@ -385,9 +399,12 @@ class DiffVoxConsole(nn.Module):
         # 4. 8-band dynamic Mid-channel BGM pocket carving (Side completely untouched)
         bgm_mid = 0.5 * (bgm_stereo[:, 0, :] + bgm_stereo[:, 1, :])
         bgm_side = 0.5 * (bgm_stereo[:, 0, :] - bgm_stereo[:, 1, :])
-        b_basis = self.bgm_cut_basis.to(device=device, dtype=dtype)  # (8, F)
-        b_cut_freqs = -torch.matmul(bgm_mid_cut_db, b_basis).transpose(1, 2)  # (B, F, T)
-        bgm_mid_carved = self._apply_min_phase_stft_eq(bgm_mid, b_cut_freqs)
+        bgm_mid_carved = self._apply_min_phase_band_eq(
+            bgm_mid,
+            -bgm_mid_cut_db,
+            self.bgm_cut_real_basis,
+            self.bgm_cut_imag_basis,
+        )
 
         b_gain = torch.pow(10.0, params["bgm_gain_db"] / 20.0).view(bsz, 1, 1)
         bgm_carved = torch.stack(
