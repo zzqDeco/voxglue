@@ -12,10 +12,20 @@ from pathlib import Path
 import torch
 
 from voxglue.config import VoxGlueConfig
+from voxglue.datasets import CachedTrack, TrackEntry, VoxGlueMultitrackDataset, compute_active_starts
+from voxglue.degradation import DryVocalDegrader, apply_covariant_gain_aug
+from voxglue.dfnet3_enhancer import (
+    DF3_FFT_SIZE,
+    build_vorbis_window,
+    extract_df3_features,
+    simulate_pre_dfnet3_capture,
+    vorbis_istft_synthesize,
+    vorbis_stft_analyze,
+)
 from voxglue.dsp import DiffVoxConsole
 from voxglue.export import export_pack
 from voxglue.features import VoxGlueFeatureExtractor
-from voxglue.losses import VoxGlueLoss
+from voxglue.losses import MultiResolutionSTFTLoss, VoxGlueLoss
 from voxglue.model import VoxGlueNet
 
 
@@ -129,6 +139,191 @@ def test_onnx_export_and_manifest_schema() -> None:
             assert res.returncode == 0, f"Singee manifest check failed: {res.stdout}\n{res.stderr}"
 
 
+def test_fused_mid_side_stft_exact_equivalence() -> None:
+    mr = MultiResolutionSTFTLoss()
+    pred = torch.randn(2, 2, 24_000) * 0.1
+    tgt = torch.randn(2, 2, 24_000) * 0.1
+    mix_fused, ms_fused = mr.forward_stereo_and_mid_side(pred, tgt)
+
+    mix_ref = mr(pred, tgt)
+    p_mid = 0.5 * (pred[:, 0, :] + pred[:, 1, :])
+    p_side = 0.5 * (pred[:, 0, :] - pred[:, 1, :])
+    t_mid = 0.5 * (tgt[:, 0, :] + tgt[:, 1, :])
+    t_side = 0.5 * (tgt[:, 0, :] - tgt[:, 1, :])
+    ms_ref = 0.5 * (mr(p_mid, t_mid) + mr(p_side, t_side))
+
+    assert abs(float(mix_fused - mix_ref)) < 1e-5, f"mix mismatch: {mix_fused} vs {mix_ref}"
+    assert abs(float(ms_fused - ms_ref)) < 1e-5, f"ms mismatch: {ms_fused} vs {ms_ref}"
+
+
+def test_ram_cache_dataset_slicing() -> None:
+    sr = 48_000
+    chunk = sr * 2  # 2s chunk for fast CPU check
+    total = sr * 12  # 12s synthetic track
+    v_mono = torch.randn(total) * 0.1
+    v_st = torch.stack([v_mono, v_mono], dim=0)
+    b_st = torch.randn(2, total) * 0.1
+    m_st = v_st + b_st
+    starts = compute_active_starts(v_mono, sr, chunk, min_vocal_rms=1e-3)
+    assert len(starts) >= 8
+
+    entry = TrackEntry(
+        track_id="train/synth_01",
+        split="train",
+        vocal_path=Path("/nonexistent/vocals.wav"),
+        bgm_path=Path("/nonexistent/accompaniment.wav"),
+        mix_path=Path("/nonexistent/mixture.wav"),
+        num_frames=total,
+        sample_rate_hz=sr,
+    )
+    cache = {
+        entry.track_id: CachedTrack(
+            vocal_mono=v_mono.to(torch.float16),
+            vocal_stereo=v_st.to(torch.float16),
+            bgm_stereo=b_st.to(torch.float16),
+            mix_stereo=m_st.to(torch.float16),
+            active_starts=starts,
+        )
+    }
+    ds = VoxGlueMultitrackDataset(
+        [entry],
+        target_sr=sr,
+        chunk_samples=chunk,
+        chunks_per_track=4,
+        ref_dropout_prob=0.0,
+        min_ref_separation_sec=4.0,
+        deterministic=True,
+        ram_cache=cache,
+    )
+    sample = ds[0]
+    assert sample["vocal_mono"].shape == (chunk,)
+    assert sample["bgm_stereo"].shape == (2, chunk)
+    assert sample["mix_stereo"].shape == (2, chunk)
+    assert sample["ref_vocal_mono"].shape == (chunk,)
+    assert float(sample["has_ref"].item()) == 1.0
+
+
+def test_dfnet3_vorbis_roundtrip_and_profile_config() -> None:
+    # 1. Exact Vorbis 960/480 STFT -> iSTFT round-trip (< 1e-5 error)
+    window = build_vorbis_window(DF3_FFT_SIZE)
+    sig = torch.randn(48_000) * 0.25
+    spec = vorbis_stft_analyze(sig, window)
+    recon = vorbis_istft_synthesize(spec, window, sig.shape[0])
+    max_err = float((sig - recon).abs().max().item())
+    assert max_err < 1e-5, f"Vorbis STFT round-trip error too large: {max_err}"
+
+    # Feature extractor shape check
+    feat_erb, feat_spec = extract_df3_features(spec)
+    assert feat_erb.shape == (1, 1, spec.shape[0] + 2, 32)
+    assert feat_spec.shape == (1, 2, spec.shape[0] + 6, 96)
+    assert torch.isfinite(feat_erb).all() and torch.isfinite(feat_spec).all()
+
+    # Pre-DFNet3 capture simulation finite & bounded
+    bgm = torch.randn(48_000) * 0.15
+    cap = simulate_pre_dfnet3_capture(sig, bgm, 48_000, seed=1234)
+    assert cap.shape == sig.shape and torch.isfinite(cap).all() and float(cap.abs().max()) <= 0.99
+
+    # Atomic WAV write to .tmp suffix requires explicit format="WAV" (run when soundfile is installed)
+    try:
+        import numpy as np
+        import soundfile as sf
+    except ImportError:
+        sf = None
+    if sf is not None:
+        with tempfile.TemporaryDirectory(prefix="voxglue-wav-tmp-") as tmp_wav_dir:
+            tmp_wav = Path(tmp_wav_dir) / ".vocals_dfnet3.wav.tmp"
+            out_wav = Path(tmp_wav_dir) / "vocals_dfnet3.wav"
+            arr = cap.numpy()
+            sf.write(str(tmp_wav), np.stack([arr, arr], axis=1), 48_000, subtype="FLOAT", format="WAV")
+            tmp_wav.replace(out_wav)
+            info = sf.info(str(out_wav))
+            assert info.samplerate == 48_000 and info.channels == 2 and info.frames == 48_000
+
+    # 2. DryVocalDegrader dfnet3 profile (no room reverb tail) & deterministic seeded repeatability
+    deg = DryVocalDegrader(sample_rate_hz=48_000, profile="dfnet3")
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(20261224)
+        out1 = deg(sig.unsqueeze(0))
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(20261224)
+        out2 = deg(sig.unsqueeze(0))
+    assert torch.allclose(out1, out2, atol=1e-6)
+
+    # 3. DFNet3 profile YAML & ONNX manifest validation
+    cfg_path = Path(__file__).resolve().parents[1] / "configs" / "voxglue_dfnet3_v1.yaml"
+    cfg = VoxGlueConfig.from_yaml(cfg_path)
+    assert cfg.pack_id == "mix-voxglue-dfnet3-v1"
+    assert cfg.training.vocal_profile == "dfnet3"
+    assert cfg.training.bgm_gain_aug_db == 3.0
+
+    model = VoxGlueNet(cfg)
+    with tempfile.TemporaryDirectory(prefix="voxglue-df3-export-") as tmp:
+        pack_dir = export_pack(model, cfg, out_dir=tmp, fmt="onnx")
+        runtime_cfg = json.loads((pack_dir / "voxglue_config.json").read_text(encoding="utf-8"))
+        assert runtime_cfg["packId"] == "mix-voxglue-dfnet3-v1"
+        assert runtime_cfg["vocalProfile"] == "dfnet3"
+        manifest_path = pack_dir / "model-manifest.json"
+        singee_manifest_cli = Path("/Users/zhaoziqian/singee/ops/manifest.py")
+        if singee_manifest_cli.is_file():
+            res = subprocess.run(
+                [sys.executable, str(singee_manifest_cli), "verify-model-manifest", "--manifest", str(manifest_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert res.returncode == 0, f"Singee manifest check failed: {res.stdout}\n{res.stderr}"
+
+
+def test_covariant_gain_aug_and_dfnet3_v2_config() -> None:
+    torch.manual_seed(7)
+    bgm = torch.randn(4, 2, 1024) * 0.25
+    voc_t = torch.randn(4, 2, 1024) * 0.20
+    mix_t = bgm + voc_t
+    # Normalize each item <= 0.72 peak, then push item 0 near ceiling (0.96) to exercise clamp
+    for i in range(4):
+        p = float(mix_t[i].abs().max().item())
+        target_p = 0.96 if i == 0 else 0.70
+        s = target_p / max(p, 1e-4)
+        bgm[i] *= s
+        voc_t[i] *= s
+        mix_t[i] *= s
+
+    bgm_a, voc_a, mix_a = apply_covariant_gain_aug(bgm, voc_t, mix_t, span_db=2.5)
+    assert mix_a.abs().max() <= 0.98 + 1e-5, f"mix peak exceeded 0.98: {mix_a.abs().max()}"
+    assert torch.allclose(mix_a, bgm_a + voc_a, atol=1e-5)
+    # Ratios preserved exactly per batch item
+    for i in range(4):
+        scale_b = float((bgm_a[i].abs().mean() / bgm[i].abs().mean()).item())
+        scale_v = float((voc_a[i].abs().mean() / voc_t[i].abs().mean()).item())
+        scale_m = float((mix_a[i].abs().mean() / mix_t[i].abs().mean()).item())
+        assert abs(scale_b - scale_v) < 1e-5 and abs(scale_b - scale_m) < 1e-5
+
+    cfg_path = Path(__file__).resolve().parents[1] / "configs" / "voxglue_dfnet3_v2.yaml"
+    cfg = VoxGlueConfig.from_yaml(cfg_path)
+    assert cfg.pack_id == "mix-voxglue-dfnet3-v2"
+    assert cfg.version == "0.2.0"
+    assert cfg.training.vocal_profile == "dfnet3"
+    assert cfg.training.bgm_gain_aug_db == 2.5
+    assert cfg.training.epochs == 25
+    assert cfg.training.loss_weights.vocal_stft == 0.30
+    assert cfg.training.loss_weights.loudness == 0.50
+    assert cfg.training.loss_weights.smoothness == 0.15
+
+    model = VoxGlueNet(cfg)
+    with tempfile.TemporaryDirectory(prefix="voxglue-df3-v2-export-") as tmp:
+        pack_dir = export_pack(model, cfg, out_dir=tmp, fmt="onnx")
+        manifest_path = pack_dir / "model-manifest.json"
+        singee_manifest_cli = Path("/Users/zhaoziqian/singee/ops/manifest.py")
+        if singee_manifest_cli.is_file():
+            res = subprocess.run(
+                [sys.executable, str(singee_manifest_cli), "verify-model-manifest", "--manifest", str(manifest_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert res.returncode == 0, f"Singee manifest check failed: {res.stdout}\n{res.stderr}"
+
+
 if __name__ == "__main__":
     test_feature_extractor_shapes_and_ref_mask()
     print("[PASS] test_feature_extractor_shapes_and_ref_mask")
@@ -136,6 +331,14 @@ if __name__ == "__main__":
     print("[PASS] test_model_param_count_and_bounds")
     test_diff_console_forward_and_backward_cpu()
     print("[PASS] test_diff_console_forward_and_backward_cpu")
+    test_fused_mid_side_stft_exact_equivalence()
+    print("[PASS] test_fused_mid_side_stft_exact_equivalence")
+    test_ram_cache_dataset_slicing()
+    print("[PASS] test_ram_cache_dataset_slicing")
+    test_dfnet3_vorbis_roundtrip_and_profile_config()
+    print("[PASS] test_dfnet3_vorbis_roundtrip_and_profile_config")
+    test_covariant_gain_aug_and_dfnet3_v2_config()
+    print("[PASS] test_covariant_gain_aug_and_dfnet3_v2_config")
     test_onnx_export_and_manifest_schema()
     print("[PASS] test_onnx_export_and_manifest_schema")
     print("ALL VOXGLUE SMOKE TESTS PASSED")
