@@ -219,6 +219,9 @@ class VoxGlueFeatureExtractor(nn.Module):
         b_feat = torch.cat([b_mid_erb, b_side_erb, b_rms, b_crest], dim=-1)
 
         # 3. Optional reference vocal features (66 dims) with strict zeroing when absent
+        if not self.cfg.use_ref_stream:
+            return torch.cat([v_feat, b_feat], dim=-1)
+
         if ref_vocal_mono is None:
             r_feat = torch.zeros(bsz, target_frames, self.cfg.ref_feat_dim, device=device, dtype=dtype)
         else:

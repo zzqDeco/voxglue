@@ -162,3 +162,96 @@ def apply_covariant_gain_aug(
         vocal_target_stereo * joint_scale,
         mix_target * joint_scale,
     )
+
+
+@torch.no_grad()
+def _windowed_sinc_resample_1d(x: torch.Tensor, target_len: int, half_taps: int = 8) -> torch.Tensor:
+    """High-fidelity pure-PyTorch 16-tap Hann-windowed sinc resampler for `(C, L_in) -> (C, target_len)`.
+
+    Preserves full `20 kHz` high-frequency air and exact linear stem superposition (`mix == bgm + vocal`).
+    """
+    src_len = x.shape[-1]
+    if src_len == target_len:
+        return x
+    device = x.device
+    x_f = x.float()
+    ratio = float(src_len - 1) / float(max(1, target_len - 1))
+    pos = torch.arange(target_len, device=device, dtype=torch.float32) * ratio  # (T_out,)
+    center = torch.floor(pos).to(torch.long)  # (T_out,)
+    frac = pos - center.to(torch.float32)  # [0, 1)
+
+    offsets = torch.arange(-half_taps + 1, half_taps + 1, device=device, dtype=torch.long)  # (2K,)
+    idx = (center.unsqueeze(-1) + offsets.unsqueeze(0)).clamp(0, src_len - 1)  # (T_out, 2K)
+    dt = offsets.unsqueeze(0).to(torch.float32) - frac.unsqueeze(-1)  # (T_out, 2K)
+
+    # Anti-aliasing cutoff when downsampling (ratio > 1.0)
+    cutoff = min(1.0, 1.0 / max(ratio, 1e-6))
+    sinc = torch.sinc(dt * cutoff)
+    win = 0.5 * (1.0 + torch.cos(math.pi * dt / float(half_taps))) * (dt.abs() <= float(half_taps))
+    w = sinc * win
+    w = w / w.sum(dim=-1, keepdim=True).clamp_min(1e-8)  # (T_out, 2K)
+
+    # Gather along time dim in chunks of 65536 output samples to keep memory tiny
+    out = torch.empty((x_f.shape[0], target_len), device=device, dtype=torch.float32)
+    step = 65536
+    for s0 in range(0, target_len, step):
+        s1 = min(target_len, s0 + step)
+        gathered = x_f[:, idx[s0:s1]]  # (C, chunk, 2K)
+        out[:, s0:s1] = (gathered * w[s0:s1].unsqueeze(0)).sum(dim=-1)
+    return out.to(dtype=x.dtype)
+
+
+@torch.no_grad()
+def apply_covariant_varispeed(
+    vocal_mono: torch.Tensor,
+    vocal_target_stereo: torch.Tensor,
+    bgm_stereo: torch.Tensor,
+    mix_target: torch.Tensor,
+    max_semitones: float,
+    target_samples: int = 480_000,
+    rng: torch.Generator | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Applies identical fractional varispeed pitch shift (`±max_semitones`) to a single song window.
+
+    Operates on 1-sample tensors `(N,)`, `(2, N)`, `(2, N)`, `(2, N)` with `N >= target_samples`,
+    returning exact `(target_samples,)` / `(2, target_samples)` slices with zero phase-vocoder
+    artifacts and machine-precision stem linearity.
+    """
+    n_avail = min(
+        vocal_mono.shape[-1],
+        vocal_target_stereo.shape[-1],
+        bgm_stereo.shape[-1],
+        mix_target.shape[-1],
+    )
+    if max_semitones <= 0.0 or n_avail <= target_samples:
+        start = 0
+        if n_avail > target_samples:
+            max_off = n_avail - target_samples
+            start = int(torch.randint(0, max_off + 1, (1,), generator=rng).item())
+        end = start + target_samples
+        return (
+            vocal_mono[start:end],
+            vocal_target_stereo[:, start:end],
+            bgm_stereo[:, start:end],
+            mix_target[:, start:end],
+        )
+
+    u = float(torch.rand((1,), generator=rng).item())
+    semi = (2.0 * u - 1.0) * float(max_semitones)
+    rate = 2.0 ** (semi / 12.0)
+    need = max(64, min(n_avail, int(round(target_samples * rate))))
+    max_start = max(0, n_avail - need)
+    start = int(torch.randint(0, max_start + 1, (1,), generator=rng).item()) if max_start > 0 else 0
+    end = start + need
+
+    stacked = torch.cat(
+        [
+            vocal_mono[start:end].unsqueeze(0),
+            vocal_target_stereo[:, start:end],
+            bgm_stereo[:, start:end],
+            mix_target[:, start:end],
+        ],
+        dim=0,
+    )  # (7, need)
+    resampled = _windowed_sinc_resample_1d(stacked, target_samples)
+    return resampled[0], resampled[1:3], resampled[3:5], resampled[5:7]

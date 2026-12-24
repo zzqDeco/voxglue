@@ -15,7 +15,7 @@ import onnx
 import torch
 
 from voxglue.config import VoxGlueConfig
-from voxglue.model import VoxGlueNet
+from voxglue.model import build_voxglue_model
 
 OUTPUT_NAMES = ["rider_db", "vocal_eq_db", "bgm_mid_cut_db", "global_params"]
 WEIGHTS_LICENSE = "CC BY-NC-SA 4.0"
@@ -66,7 +66,7 @@ def write_model_manifest(
 
 
 def verify_onnx_parity(
-    model: VoxGlueNet,
+    model: torch.nn.Module,
     onnx_path: Path,
     dummy_input: torch.Tensor,
     atol: float = 1e-4,
@@ -96,7 +96,7 @@ def verify_onnx_parity(
 
 
 def export_pack(
-    model: VoxGlueNet,
+    model: torch.nn.Module,
     cfg: VoxGlueConfig,
     out_dir: str | Path,
     fmt: str = "onnx",
@@ -163,7 +163,7 @@ def main() -> None:
     args = parser.parse_args()
 
     cfg = VoxGlueConfig.from_yaml(args.config)
-    model = VoxGlueNet(cfg)
+    model = build_voxglue_model(cfg)
 
     if args.checkpoint is not None:
         ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=False)

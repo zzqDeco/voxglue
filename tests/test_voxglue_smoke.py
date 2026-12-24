@@ -13,7 +13,7 @@ import torch
 
 from voxglue.config import VoxGlueConfig
 from voxglue.datasets import CachedTrack, TrackEntry, VoxGlueMultitrackDataset, compute_active_starts
-from voxglue.degradation import DryVocalDegrader, apply_covariant_gain_aug
+from voxglue.degradation import DryVocalDegrader, apply_covariant_gain_aug, apply_covariant_varispeed
 from voxglue.dfnet3_enhancer import (
     DF3_FFT_SIZE,
     build_vorbis_window,
@@ -26,7 +26,7 @@ from voxglue.dsp import DiffVoxConsole
 from voxglue.export import export_pack
 from voxglue.features import VoxGlueFeatureExtractor
 from voxglue.losses import MultiResolutionSTFTLoss, VoxGlueLoss
-from voxglue.model import VoxGlueNet
+from voxglue.model import VoxGlueNet, build_voxglue_model
 
 
 def test_feature_extractor_shapes_and_ref_mask() -> None:
@@ -324,6 +324,106 @@ def test_covariant_gain_aug_and_dfnet3_v2_config() -> None:
             assert res.returncode == 0, f"Singee manifest check failed: {res.stdout}\n{res.stderr}"
 
 
+def test_v3_moe_8m_params_soft_em_and_onnx_export() -> None:
+    cfg = VoxGlueConfig(
+        pack_id="mix-voxglue-dfnet3-v3",
+        version="0.3.0",
+    )
+    cfg.audio.use_ref_stream = False
+    cfg.model.arch = "v3_moe"
+    cfg.model.d_model = 256
+    cfg.model.n_heads = 8
+    cfg.model.n_blocks = 5
+    cfg.model.ffn_mult = 4
+    cfg.model.num_experts = 4
+    cfg.model.conv2d_channels = 32
+    cfg.training.vocal_profile = "dfnet3"
+
+    assert cfg.audio.total_feat_dim == 134
+    model = build_voxglue_model(cfg)
+    n_params = sum(p.numel() for p in model.parameters())
+    assert 8_000_000 <= n_params <= 9_200_000, f"Expected ~8.5M params, got {n_params:,}"
+
+    # Verify covariant windowed-sinc varispeed linearity (mix == bgm + vocal)
+    gen = torch.Generator().manual_seed(42)
+    n_long = 57_600  # 1.2s for fast CPU test
+    n_out = 48_000   # 1.0s
+    v_m = torch.randn(n_long) * 0.1
+    v_s = torch.stack([v_m, v_m * 0.9], dim=0)
+    b_s = torch.randn(2, n_long) * 0.1
+    m_s = v_s + b_s
+    v_mr, v_sr, b_sr, m_sr = apply_covariant_varispeed(
+        v_m, v_s, b_s, m_s, max_semitones=1.5, target_samples=n_out, rng=gen
+    )
+    assert v_mr.shape == (n_out,) and m_sr.shape == (2, n_out)
+    assert torch.allclose(m_sr, v_sr + b_sr, atol=1e-5)
+
+    # Compact 1.0s forward + SoftEMMoELoss backward with mixed true_stem / pseudo_stem mask
+    cfg_small = VoxGlueConfig.from_dict(cfg.to_dict())
+    cfg_small.audio.window_frames = 50
+    cfg_small.audio.vocal_eq_pool_factor = 10
+    extractor = VoxGlueFeatureExtractor(cfg_small.audio)
+    model_small = build_voxglue_model(cfg_small)
+    console = DiffVoxConsole(cfg_small, reverb_ir_sec=0.35)
+    criterion = VoxGlueLoss(cfg_small.training.loss_weights, sample_rate_hz=cfg_small.audio.sample_rate_hz)
+
+    n_samples = cfg_small.audio.window_samples
+    vocal_dry = torch.randn(2, n_samples) * 0.06
+    bgm_stereo = torch.randn(2, 2, n_samples) * 0.06
+    mix_target = (bgm_stereo + vocal_dry.unsqueeze(1) * 1.1).clamp(-0.9, 0.9)
+    feat = extractor.extract(vocal_dry, bgm_stereo)
+    assert feat.shape == (2, 50, 134)
+
+    pi, r_all, e_all, c_all, g_all = model_small.forward_all_experts(feat)
+    assert pi.shape == (2, 4) and r_all.shape == (2, 4, 50, 1) and e_all.shape == (2, 4, 5, 12)
+    loss, metrics = criterion.forward_moe(
+        console,
+        vocal_dry,
+        bgm_stereo,
+        mix_target,
+        vocal_dry,
+        pi,
+        r_all,
+        e_all,
+        c_all,
+        g_all,
+        is_true_stem=torch.tensor([1.0, 0.0]),
+        tau=0.35,
+        balance_weight=0.03,
+        min_resp=0.03,
+        use_checkpoint=True,
+    )
+    assert torch.isfinite(loss), f"Non-finite MoE loss: {metrics}"
+    assert len(metrics["expert_resp"]) == 4
+    loss.backward()
+    router_grad = sum(
+        1 for p in model_small.router.parameters() if p.grad is not None and p.grad.abs().sum() > 0
+    )
+    assert router_grad > 0, "Router received zero gradients"
+    for idx, exp in enumerate(model_small.experts):
+        eg = sum(1 for p in exp.parameters() if p.grad is not None and p.grad.abs().sum() > 0)
+        assert eg > 5, f"Expert {idx} received too few gradients: {eg}"
+
+    # Full 500-frame Top-1 branchless ONNX opset-17 export + Singee manifest check
+    with tempfile.TemporaryDirectory(prefix="voxglue-v3-onnx-") as tmp:
+        pack_dir = export_pack(model, cfg, out_dir=tmp, fmt="onnx")
+        runtime_cfg = json.loads((pack_dir / "voxglue_config.json").read_text(encoding="utf-8"))
+        assert runtime_cfg["arch"] == "v3_moe"
+        assert runtime_cfg["useRefStream"] is False
+        assert runtime_cfg["numExperts"] == 4
+        assert runtime_cfg["inputShape"] == [1, 500, 134]
+        manifest_path = pack_dir / "model-manifest.json"
+        singee_manifest_cli = Path("/Users/zhaoziqian/singee/ops/manifest.py")
+        if singee_manifest_cli.is_file():
+            res = subprocess.run(
+                [sys.executable, str(singee_manifest_cli), "verify-model-manifest", "--manifest", str(manifest_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert res.returncode == 0, f"Singee manifest check failed: {res.stdout}\n{res.stderr}"
+
+
 if __name__ == "__main__":
     test_feature_extractor_shapes_and_ref_mask()
     print("[PASS] test_feature_extractor_shapes_and_ref_mask")
@@ -339,6 +439,8 @@ if __name__ == "__main__":
     print("[PASS] test_dfnet3_vorbis_roundtrip_and_profile_config")
     test_covariant_gain_aug_and_dfnet3_v2_config()
     print("[PASS] test_covariant_gain_aug_and_dfnet3_v2_config")
+    test_v3_moe_8m_params_soft_em_and_onnx_export()
+    print("[PASS] test_v3_moe_8m_params_soft_em_and_onnx_export")
     test_onnx_export_and_manifest_schema()
     print("[PASS] test_onnx_export_and_manifest_schema")
     print("ALL VOXGLUE SMOKE TESTS PASSED")

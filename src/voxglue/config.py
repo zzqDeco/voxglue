@@ -48,6 +48,7 @@ class AudioConfig:
     bgm_mid_erb_bands: int = 48
     bgm_side_erb_bands: int = 16
     vocal_eq_pool_factor: int = 20
+    use_ref_stream: bool = True
 
     @property
     def window_samples(self) -> int:
@@ -74,7 +75,9 @@ class AudioConfig:
 
     @property
     def total_feat_dim(self) -> int:
-        return self.vocal_feat_dim + self.bgm_feat_dim + self.ref_feat_dim
+        if self.use_ref_stream:
+            return self.vocal_feat_dim + self.bgm_feat_dim + self.ref_feat_dim
+        return self.vocal_feat_dim + self.bgm_feat_dim
 
     @property
     def vocal_eq_frames(self) -> int:
@@ -93,9 +96,13 @@ class BandsConfig:
 
 @dataclass
 class ModelConfig:
+    arch: str = "v1"  # "v1" | "v3_moe"
     d_model: int = 160
     n_heads: int = 4
     n_blocks: int = 4
+    ffn_mult: int = 2
+    num_experts: int = 1
+    conv2d_channels: int = 32
     dropout: float = 0.1
     rider_max_db: float = 6.0
     vocal_eq_max_db: float = 8.0
@@ -116,10 +123,16 @@ class LossWeights:
 class TrainingConfig:
     vocal_profile: str = "general"  # "general" | "dfnet3"
     bgm_gain_aug_db: float = 0.0
+    varispeed_semitones: float = 0.0
     batch_size: int = 12
     lr: float = 3.0e-4
     weight_decay: float = 1.0e-4
     epochs: int = 60
+    stage2_true_stem_epochs: int = 0
+    moe_tau_start: float = 0.45
+    moe_tau_end: float = 0.10
+    moe_balance_weight: float = 0.03
+    moe_min_resp: float = 0.03
     ref_dropout_prob: float = 0.5
     min_ref_separation_sec: float = 20.0
     min_vocal_rms_dbfs: float = -42.0
@@ -173,6 +186,9 @@ class VoxGlueConfig:
             "schemaVersion": 1,
             "packId": self.pack_id,
             "version": self.version,
+            "arch": self.model.arch,
+            "useRefStream": self.audio.use_ref_stream,
+            "numExperts": self.model.num_experts,
             "vocalProfile": self.training.vocal_profile,
             "sampleRateHz": self.audio.sample_rate_hz,
             "nFft": self.audio.n_fft,
