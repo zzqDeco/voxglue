@@ -1,0 +1,399 @@
+# SPDX-License-Identifier: Apache-2.0
+"""DiffVoxConsole: GPU-vectorized, fully differentiable 48 kHz stereo mixing console."""
+
+from __future__ import annotations
+
+import math
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from voxglue.config import VoxGlueConfig
+from voxglue.model import decode_global_params
+
+EPS = 1e-8
+LIMITER_CEILING = 10.0 ** (-1.0 / 20.0)  # -1.0 dBFS (~0.8913)
+LOG10_OVER_20 = math.log(10.0) / 20.0
+
+
+def build_log_freq_basis(
+    sample_rate_hz: int,
+    n_fft: int,
+    centers_hz: list[float] | tuple[float, ...],
+) -> torch.Tensor:
+    """Builds smooth triangular log-frequency EQ basis of shape `(num_bands, n_freqs)`."""
+    n_freqs = n_fft // 2 + 1
+    freqs = torch.linspace(0.0, float(sample_rate_hz) * 0.5, n_freqs)
+    log_f = torch.log2(freqs.clamp_min(20.0))
+    log_c = torch.log2(torch.tensor(list(centers_hz), dtype=torch.float32).clamp_min(20.0))
+
+    num_bands = len(centers_hz)
+    basis = torch.zeros(num_bands, n_freqs, dtype=torch.float32)
+    for i in range(num_bands):
+        left = log_c[i - 1] if i > 0 else log_c[i] - (log_c[i + 1] - log_c[i])
+        center = log_c[i]
+        right = log_c[i + 1] if i + 1 < num_bands else log_c[i] + (log_c[i] - log_c[i - 1])
+        up = (log_f - left) / (center - left).clamp_min(1e-4)
+        down = (right - log_f) / (right - center).clamp_min(1e-4)
+        tri = torch.minimum(up, down).clamp_min(0.0)
+        # Keep edge bands smoothly extended as gentle shelves
+        if i == 0:
+            tri = torch.where(log_f < center, torch.ones_like(tri), tri)
+        if i == num_bands - 1:
+            tri = torch.where(log_f > center, torch.ones_like(tri), tri)
+        basis[i] = tri
+    return basis
+
+
+def _smooth_conv_len(min_len: int) -> int:
+    """Rounds FFT length up to a smooth multiple of 65536 (fast in cuFFT and PocketFFT)."""
+    if min_len <= 4096:
+        return 1 << int(math.ceil(math.log2(max(min_len, 2))))
+    if min_len <= 65536:
+        return 1 << int(math.ceil(math.log2(min_len)))
+    block = 65536
+    return ((min_len + block - 1) // block) * block
+
+
+def differentiable_soft_limit(x: torch.Tensor, ceiling: float = LIMITER_CEILING) -> torch.Tensor:
+    """Transparent soft limiter below `0.75 * ceiling` curving smoothly to `ceiling`."""
+    knee = 0.75 * ceiling
+    headroom = ceiling - knee
+    mag = x.abs()
+    excess = (mag - knee).clamp_min(0.0)
+    limited_mag = torch.where(
+        mag <= knee,
+        mag,
+        knee + headroom * torch.tanh(excess / headroom),
+    )
+    return torch.sign(x) * limited_mag
+
+
+class DiffVoxConsole(nn.Module):
+    """Differentiable stereo mixing desk mapping `VoxGlueNet` curves onto raw audio stems.
+
+    Processing stages:
+      1. 12-band dynamic minimum-phase STFT vocal EQ
+      2. 50 Hz vocal rider + vectorized soft-knee optical compressor
+      3. 8-tap stereo early reflections + vocal-ducked multi-band damped FDN-style reverb
+      4. 8-band dynamic minimum-phase Mid-channel BGM pocket carver (Side untouched)
+      5. Linked stereo bus glue compressor + subtle saturation + `-1.0 dBFS` soft limiter
+    """
+
+    def __init__(self, cfg: VoxGlueConfig | None = None, reverb_ir_sec: float = 2.0) -> None:
+        super().__init__()
+        self.cfg = cfg or VoxGlueConfig()
+        sr = self.cfg.audio.sample_rate_hz
+        n_fft = self.cfg.audio.n_fft
+        self.sample_rate_hz = sr
+        self.n_fft = n_fft
+        self.hop_length = self.cfg.audio.hop_length
+        self.env_hop = max(1, sr // 100)  # 10 ms RMS envelope frames
+
+        self.register_buffer("window", torch.hann_window(n_fft), persistent=False)
+        self.register_buffer(
+            "vocal_eq_basis",
+            build_log_freq_basis(sr, n_fft, self.cfg.bands.vocal_eq_centers_hz),
+            persistent=False,
+        )
+        self.register_buffer(
+            "bgm_cut_basis",
+            build_log_freq_basis(sr, n_fft, self.cfg.bands.bgm_mid_cut_centers_hz),
+            persistent=False,
+        )
+
+        # Minimum-phase cepstral lifting mask of length `n_fft`
+        lifter = torch.zeros(n_fft, dtype=torch.float32)
+        lifter[0] = 1.0
+        lifter[1 : n_fft // 2] = 2.0
+        lifter[n_fft // 2] = 1.0
+        self.register_buffer("min_phase_lifter", lifter, persistent=False)
+
+        # Fixed decorrelated stereo reverb noise carriers (deterministic across runs)
+        ir_len = max(512, int(round(reverb_ir_sec * sr)))
+        self.ir_len = ir_len
+        gen = torch.Generator().manual_seed(20261224)
+        raw_l = torch.randn(ir_len, generator=gen)
+        raw_r = torch.randn(ir_len, generator=gen)
+        # Pre-delay (28 ms) fade-in for crisp dry vocal transients
+        predelay = int(0.028 * sr)
+        t_ir = torch.arange(ir_len, dtype=torch.float32) / float(sr)
+        onset = torch.clamp((torch.arange(ir_len, dtype=torch.float32) - float(predelay)) / (0.015 * sr), 0.0, 1.0)
+        # Split carriers into low/mid (< 3.5 kHz) and high (>= 3.5 kHz) using FFT mask
+        n_ir_fft = _smooth_conv_len(ir_len)
+        freqs_ir = torch.linspace(0.0, float(sr) * 0.5, n_ir_fft // 2 + 1)
+        hi_mask = torch.sigmoid((freqs_ir - 3500.0) / 800.0)
+        lo_mask = 1.0 - hi_mask
+
+        def _split_carrier(noise: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            spec = torch.fft.rfft(noise, n=n_ir_fft)
+            lo = torch.fft.irfft(spec * lo_mask, n=n_ir_fft)[:ir_len] * onset
+            hi = torch.fft.irfft(spec * hi_mask, n=n_ir_fft)[:ir_len] * onset
+            lo = lo / (lo.norm() + EPS)
+            hi = hi / (hi.norm() + EPS)
+            return lo, hi
+
+        lo_l, hi_l = _split_carrier(raw_l)
+        lo_r, hi_r = _split_carrier(raw_r)
+        self.register_buffer("rev_lo_l", lo_l, persistent=False)
+        self.register_buffer("rev_hi_l", hi_l, persistent=False)
+        self.register_buffer("rev_lo_r", lo_r, persistent=False)
+        self.register_buffer("rev_hi_r", hi_r, persistent=False)
+        self.register_buffer("rev_t", t_ir, persistent=False)
+
+        # Decorrelated 8-tap stereo early reflection delays (ms) and gains
+        er_taps_l = [(11.4, 0.42), (18.5, -0.31), (27.6, 0.24), (37.2, 0.17)]
+        er_taps_r = [(12.8, 0.40), (20.4, 0.30), (30.0, -0.23), (39.0, 0.16)]
+        er_ir = torch.zeros(2, ir_len, dtype=torch.float32)
+        for ms, g in er_taps_l:
+            idx = min(ir_len - 1, max(1, int(round(ms * 0.001 * sr))))
+            er_ir[0, idx] = g
+        for ms, g in er_taps_r:
+            idx = min(ir_len - 1, max(1, int(round(ms * 0.001 * sr))))
+            er_ir[1, idx] = g
+        self.register_buffer("er_ir", er_ir, persistent=False)
+
+    def _apply_min_phase_stft_eq(
+        self,
+        mono: torch.Tensor,
+        gain_db_frames: torch.Tensor,
+    ) -> torch.Tensor:
+        """Applies time-varying minimum-phase EQ `gain_db_frames (B, n_freqs, T_eq)` to `mono (B, N)`."""
+        bsz, n_samples = mono.shape
+        win = self.window.to(device=mono.device, dtype=mono.dtype)
+        spec = torch.stft(
+            mono,
+            n_fft=self.n_fft,
+            hop_length=self.hop_length,
+            win_length=self.n_fft,
+            window=win,
+            center=True,
+            return_complex=True,
+        )  # (B, F, T_stft)
+        t_stft = spec.shape[-1]
+
+        # Align gain curve along time axis
+        gain_db = F.interpolate(
+            gain_db_frames, size=t_stft, mode="linear", align_corners=True
+        ).clamp(-12.0, 12.0)  # (B, F, T_stft)
+
+        # Cepstral minimum-phase reconstruction (zero pre-ringing)
+        log_mag = (gain_db * LOG10_OVER_20).transpose(1, 2)  # (B, T_stft, F)
+        cep = torch.fft.irfft(log_mag.float(), n=self.n_fft, dim=-1)
+        lifter = self.min_phase_lifter.to(device=mono.device, dtype=torch.float32)
+        min_phase = torch.fft.rfft(cep * lifter, n=self.n_fft, dim=-1)
+        mag = torch.exp(min_phase.real.clamp(-6.0, 6.0))
+        phase = min_phase.imag
+        h_complex = torch.complex(mag * torch.cos(phase), mag * torch.sin(phase))
+        h_complex = h_complex.transpose(1, 2).to(dtype=spec.dtype)
+
+        return torch.istft(
+            spec * h_complex,
+            n_fft=self.n_fft,
+            hop_length=self.hop_length,
+            win_length=self.n_fft,
+            window=win,
+            center=True,
+            length=n_samples,
+        )
+
+    def _causal_exp_smooth(self, x: torch.Tensor, tau_ms: torch.Tensor) -> torch.Tensor:
+        """Applies per-batch differentiable causal exponential smoothing on `(B, T)` at 100 Hz."""
+        bsz, t_len = x.shape
+        k_len = 48  # 480 ms smoothing support at 10 ms frame step
+        lags = torch.arange(k_len - 1, -1, -1, device=x.device, dtype=torch.float32) * 10.0
+        tau = tau_ms.float().clamp(min=2.0).unsqueeze(-1)  # (B, 1)
+        kernels = torch.exp(-lags.unsqueeze(0) / tau)
+        kernels = kernels / kernels.sum(dim=-1, keepdim=True).clamp_min(EPS)
+        x_pad = F.pad(x.float(), (k_len - 1, 0), mode="replicate").unsqueeze(0)  # (1, B, T+k-1)
+        y = F.conv1d(x_pad, kernels.unsqueeze(1), groups=bsz)  # (1, B, T)
+        return y.squeeze(0).to(dtype=x.dtype)
+
+    def _apply_compressor(
+        self,
+        mono: torch.Tensor,
+        thresh_db: torch.Tensor,
+        ratio: torch.Tensor,
+        attack_ms: torch.Tensor,
+        release_ms: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Vectorized soft-knee feed-forward compressor returning `(compressed, activity_env)`."""
+        bsz, n_samples = mono.shape
+        hop = self.env_hop
+        t_env = (n_samples + hop - 1) // hop
+        pad_len = t_env * hop - n_samples
+        padded = F.pad(mono, (0, pad_len)) if pad_len > 0 else mono
+        rms = torch.sqrt(padded.view(bsz, t_env, hop).square().mean(dim=-1).clamp_min(EPS))
+
+        # Differentiable dual-ballistic envelope blend (fast attack + smooth release)
+        fast_rms = self._causal_exp_smooth(rms, attack_ms)
+        slow_rms = self._causal_exp_smooth(rms, release_ms)
+        env_rms = torch.maximum(fast_rms, slow_rms * 0.92).clamp_min(1e-6)
+
+        env_db = 20.0 * torch.log10(env_rms)
+        over = env_db - thresh_db.unsqueeze(-1)
+        slope = (1.0 - 1.0 / ratio.clamp_min(1.01)).unsqueeze(-1)
+        gr_db = torch.where(
+            over <= -3.0,
+            torch.zeros_like(over),
+            torch.where(
+                over < 3.0,
+                slope * (over + 3.0).square() / 12.0,
+                slope * over,
+            ),
+        ).clamp(0.0, 18.0)
+
+        # Gentle automatic makeup keeping average loudness anchored around target
+        makeup_db = (0.35 * gr_db.mean(dim=-1, keepdim=True)).clamp(0.0, 5.0)
+        gain_env = torch.pow(10.0, (makeup_db - gr_db) / 20.0)
+        gain_audio = F.interpolate(
+            gain_env.unsqueeze(1), size=n_samples, mode="linear", align_corners=True
+        ).squeeze(1)
+
+        # Normalized vocal activity envelope for reverb ducking
+        ref_rms = rms.quantile(0.90, dim=-1, keepdim=True).clamp_min(1e-3)
+        activity = (fast_rms / (0.35 * ref_rms + fast_rms)).clamp(0.0, 1.0)
+        return mono * gain_audio, activity
+
+    def _apply_space_and_duck(
+        self,
+        vocal_comp: torch.Tensor,
+        activity_env: torch.Tensor,
+        er_send: torch.Tensor,
+        reverb_send: torch.Tensor,
+        rt60_s: torch.Tensor,
+        damp_ratio: torch.Tensor,
+    ) -> torch.Tensor:
+        """Applies 8-tap stereo ER + vocal-ducked multi-band damped reverb -> `(B, 2, N)`."""
+        bsz, n_samples = vocal_comp.shape
+        device = vocal_comp.device
+        dtype = vocal_comp.dtype
+        ir_len = self.ir_len
+
+        t = self.rev_t.to(device=device, dtype=torch.float32).unsqueeze(0)  # (1, L_ir)
+        rt60 = rt60_s.float().clamp(0.25, 3.0).unsqueeze(-1)
+        damp = damp_ratio.float().clamp(0.15, 0.95).unsqueeze(-1)
+
+        decay_lo = torch.exp(-6.907755 * t / rt60)
+        decay_hi = torch.exp(-6.907755 * t / (rt60 * damp))
+
+        late_l = self.rev_lo_l.to(device) * decay_lo + self.rev_hi_l.to(device) * decay_hi
+        late_r = self.rev_lo_r.to(device) * decay_lo + self.rev_hi_r.to(device) * decay_hi
+        # Normalize late energy so `reverb_send` stays perceptually consistent across RT60s
+        late_l = late_l / (late_l.norm(dim=-1, keepdim=True) + EPS)
+        late_r = late_r / (late_r.norm(dim=-1, keepdim=True) + EPS)
+        late_ir = torch.stack([late_l, late_r], dim=1)  # (B, 2, L_ir)
+
+        er_ir = self.er_ir.to(device=device, dtype=torch.float32).unsqueeze(0)
+        combined_ir = (
+            er_send.float().view(bsz, 1, 1) * er_ir
+            + reverb_send.float().view(bsz, 1, 1) * late_ir
+        )
+
+        n_fft_conv = _smooth_conv_len(n_samples + ir_len)
+        v_fft = torch.fft.rfft(vocal_comp.float(), n=n_fft_conv).unsqueeze(1)  # (B, 1, K)
+        ir_fft = torch.fft.rfft(combined_ir, n=n_fft_conv)  # (B, 2, K)
+        wet = torch.fft.irfft(v_fft * ir_fft, n=n_fft_conv)[:, :, :n_samples].to(dtype=dtype)
+
+        # Gentle self-ducking on wet reverb while actively singing (~0..-3.5 dB)
+        duck_env = self._causal_exp_smooth(activity_env, torch.full((bsz,), 120.0, device=device))
+        duck_db = -3.5 * duck_env
+        duck_gain = torch.pow(10.0, duck_db / 20.0)
+        duck_audio = F.interpolate(
+            duck_gain.unsqueeze(1), size=n_samples, mode="linear", align_corners=True
+        )
+        dry_stereo = vocal_comp.unsqueeze(1).expand(bsz, 2, n_samples)
+        return dry_stereo + wet * duck_audio
+
+    def _apply_bus_glue(self, stereo: torch.Tensor) -> torch.Tensor:
+        """Applies linked stereo slow-attack bus glue compression + subtle warmth."""
+        bsz, _, n_samples = stereo.shape
+        hop = self.env_hop
+        t_env = (n_samples + hop - 1) // hop
+        pad_len = t_env * hop - n_samples
+        padded = F.pad(stereo, (0, pad_len)) if pad_len > 0 else stereo
+        rms = torch.sqrt(
+            padded.view(bsz, 2, t_env, hop).square().mean(dim=(1, 3)).clamp_min(EPS)
+        )
+        tau_bus = torch.full((bsz,), 65.0, device=stereo.device, dtype=torch.float32)
+        env = self._causal_exp_smooth(rms, tau_bus).clamp_min(1e-6)
+        over_db = 20.0 * torch.log10(env) - (-13.5)
+        slope = 1.0 - 1.0 / 1.65
+        gr_db = torch.where(
+            over_db <= -3.0,
+            torch.zeros_like(over_db),
+            torch.where(
+                over_db < 3.0,
+                slope * (over_db + 3.0).square() / 12.0,
+                slope * over_db,
+            ),
+        ).clamp(0.0, 2.2)
+        gain_env = torch.pow(10.0, (0.6 - gr_db) / 20.0)
+        gain_audio = F.interpolate(
+            gain_env.unsqueeze(1), size=n_samples, mode="linear", align_corners=True
+        )
+        glued = stereo * gain_audio
+        return glued + 0.03 * (torch.tanh(1.15 * glued) - glued)
+
+    def forward(
+        self,
+        vocal_dry_mono: torch.Tensor,
+        bgm_stereo: torch.Tensor,
+        rider_db: torch.Tensor,
+        vocal_eq_db: torch.Tensor,
+        bgm_mid_cut_db: torch.Tensor,
+        global_params: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Renders `(mix_stereo, vocal_wet_stereo, bgm_carved_stereo)`, each `(B, 2, N)`."""
+        bsz, n_samples = vocal_dry_mono.shape
+        device = vocal_dry_mono.device
+        dtype = vocal_dry_mono.dtype
+
+        params = decode_global_params(global_params)
+
+        # 1. 12-band dynamic minimum-phase vocal EQ
+        v_basis = self.vocal_eq_basis.to(device=device, dtype=dtype)  # (12, F)
+        v_eq_freqs = torch.matmul(vocal_eq_db, v_basis).transpose(1, 2)  # (B, F, T_eq)
+        vocal_eq = self._apply_min_phase_stft_eq(vocal_dry_mono, v_eq_freqs)
+
+        # 2. 50 Hz vocal rider + soft-knee optical compressor
+        rider_audio = F.interpolate(
+            rider_db.transpose(1, 2), size=n_samples, mode="linear", align_corners=True
+        ).squeeze(1)
+        vocal_ridden = vocal_eq * torch.pow(10.0, rider_audio / 20.0)
+        vocal_comp, activity = self._apply_compressor(
+            vocal_ridden,
+            thresh_db=params["comp_thresh_db"],
+            ratio=params["comp_ratio"],
+            attack_ms=params["comp_attack_ms"],
+            release_ms=params["comp_release_ms"],
+        )
+
+        # 3. Early reflections + vocal-ducked damped reverb + vocal track gain
+        vocal_wet = self._apply_space_and_duck(
+            vocal_comp,
+            activity_env=activity,
+            er_send=params["er_send"],
+            reverb_send=params["reverb_send"],
+            rt60_s=params["reverb_rt60_s"],
+            damp_ratio=params["reverb_damp_ratio"],
+        )
+        v_gain = torch.pow(10.0, params["vocal_gain_db"] / 20.0).view(bsz, 1, 1)
+        vocal_wet = vocal_wet * v_gain
+
+        # 4. 8-band dynamic Mid-channel BGM pocket carving (Side completely untouched)
+        bgm_mid = 0.5 * (bgm_stereo[:, 0, :] + bgm_stereo[:, 1, :])
+        bgm_side = 0.5 * (bgm_stereo[:, 0, :] - bgm_stereo[:, 1, :])
+        b_basis = self.bgm_cut_basis.to(device=device, dtype=dtype)  # (8, F)
+        b_cut_freqs = -torch.matmul(bgm_mid_cut_db, b_basis).transpose(1, 2)  # (B, F, T)
+        bgm_mid_carved = self._apply_min_phase_stft_eq(bgm_mid, b_cut_freqs)
+
+        b_gain = torch.pow(10.0, params["bgm_gain_db"] / 20.0).view(bsz, 1, 1)
+        bgm_carved = torch.stack(
+            [bgm_mid_carved + bgm_side, bgm_mid_carved - bgm_side], dim=1
+        ) * b_gain
+
+        # 5. Linked stereo bus glue + soft limiter
+        mix = differentiable_soft_limit(self._apply_bus_glue(vocal_wet + bgm_carved))
+        return mix, vocal_wet, bgm_carved

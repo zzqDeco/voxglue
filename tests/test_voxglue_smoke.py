@@ -1,0 +1,141 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Fast (< 5s) CPU-only smoke tests for VoxGlue features, model, DiffVoxConsole, and export."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import torch
+
+from voxglue.config import VoxGlueConfig
+from voxglue.dsp import DiffVoxConsole
+from voxglue.export import export_pack
+from voxglue.features import VoxGlueFeatureExtractor
+from voxglue.losses import VoxGlueLoss
+from voxglue.model import VoxGlueNet
+
+
+def test_feature_extractor_shapes_and_ref_mask() -> None:
+    cfg = VoxGlueConfig()
+    extractor = VoxGlueFeatureExtractor(cfg.audio)
+    bsz = 2
+    n_samples = 48_000  # 1.0 s (50 frames) for fast CPU check
+    vocal = torch.randn(bsz, n_samples) * 0.05
+    bgm = torch.randn(bsz, 2, n_samples) * 0.05
+    ref = torch.randn(bsz, n_samples) * 0.05
+    has_ref = torch.tensor([1.0, 0.0])
+
+    feat = extractor.extract(vocal, bgm, ref, has_ref)
+    assert feat.shape == (bsz, 50, cfg.audio.total_feat_dim)
+    assert torch.isfinite(feat).all()
+    # Second item has has_ref=0 -> reference slice must be all zeros
+    assert torch.all(feat[1, :, -cfg.audio.ref_feat_dim :] == 0.0)
+    # First item has_ref flag must be 1.0
+    assert torch.allclose(feat[0, :, -1], torch.ones(50))
+
+
+def test_model_param_count_and_bounds() -> None:
+    cfg = VoxGlueConfig()
+    model = VoxGlueNet(cfg)
+    n_params = sum(p.numel() for p in model.parameters())
+    assert 800_000 <= n_params <= 3_000_000, f"Unexpected param count: {n_params}"
+
+    x = torch.randn(2, cfg.audio.window_frames, cfg.audio.total_feat_dim)
+    rider_db, vocal_eq_db, bgm_mid_cut_db, global_params = model(x)
+
+    assert rider_db.shape == (2, 500, 1)
+    assert vocal_eq_db.shape == (2, 25, 12)
+    assert bgm_mid_cut_db.shape == (2, 500, 8)
+    assert global_params.shape == (2, 10)
+
+    assert rider_db.abs().max() <= cfg.model.rider_max_db + 1e-5
+    assert vocal_eq_db.abs().max() <= cfg.model.vocal_eq_max_db + 1e-5
+    assert bgm_mid_cut_db.min() >= -1e-5
+    assert bgm_mid_cut_db.max() <= cfg.model.bgm_mid_cut_max_db + 1e-5
+    assert global_params.min() >= -1e-5 and global_params.max() <= 1.0 + 1e-5
+
+
+def test_diff_console_forward_and_backward_cpu() -> None:
+    cfg = VoxGlueConfig()
+    # Use a compact 1.0 s window (50 frames) and short IR for fast CPU gradient test
+    cfg.audio.window_frames = 50
+    cfg.audio.vocal_eq_pool_factor = 10  # 5 EQ frames
+    extractor = VoxGlueFeatureExtractor(cfg.audio)
+    model = VoxGlueNet(cfg)
+    console = DiffVoxConsole(cfg, reverb_ir_sec=0.35)
+    criterion = VoxGlueLoss(cfg.training.loss_weights, sample_rate_hz=cfg.audio.sample_rate_hz)
+
+    n_samples = cfg.audio.window_samples
+    vocal_dry = torch.randn(2, n_samples) * 0.06
+    bgm_stereo = torch.randn(2, 2, n_samples) * 0.06
+    target_mix = (bgm_stereo + vocal_dry.unsqueeze(1) * 1.2).clamp(-0.9, 0.9)
+
+    feat = extractor.extract(vocal_dry, bgm_stereo)
+    rider_db, vocal_eq_db, bgm_mid_cut_db, global_params = model(feat)
+    mix_pred, vocal_wet, bgm_carved = console(
+        vocal_dry, bgm_stereo, rider_db, vocal_eq_db, bgm_mid_cut_db, global_params
+    )
+
+    assert mix_pred.shape == (2, 2, n_samples)
+    assert vocal_wet.shape == (2, 2, n_samples)
+    assert bgm_carved.shape == (2, 2, n_samples)
+    assert torch.isfinite(mix_pred).all()
+
+    loss, metrics = criterion(
+        mix_pred, target_mix, vocal_wet, vocal_dry, rider_db, bgm_mid_cut_db, vocal_eq_db
+    )
+    assert torch.isfinite(loss), f"Non-finite loss: {metrics}"
+    loss.backward()
+
+    grads_nonzero = sum(
+        1 for p in model.parameters() if p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum() > 0
+    )
+    assert grads_nonzero > 10, f"Too few non-zero finite gradients: {grads_nonzero}"
+
+
+def test_onnx_export_and_manifest_schema() -> None:
+    cfg = VoxGlueConfig()
+    model = VoxGlueNet(cfg)
+    with tempfile.TemporaryDirectory(prefix="voxglue-export-test-") as tmp:
+        pack_dir = export_pack(model, cfg, out_dir=tmp, fmt="onnx")
+        onnx_path = pack_dir / "model.onnx"
+        manifest_path = pack_dir / "model-manifest.json"
+        config_path = pack_dir / "voxglue_config.json"
+
+        assert onnx_path.is_file() and onnx_path.stat().st_size > 100_000
+        assert config_path.is_file()
+        assert manifest_path.is_file()
+
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        assert manifest["schemaVersion"] == 1
+        pack = manifest["packs"][0]
+        assert pack["id"] == "mix-voxglue-v1"
+        assert pack["format"] == "onnx"
+        assert pack["nonCommercialOnly"] is True
+        assert pack["weightsLicense"] == "CC BY-NC-SA 4.0"
+
+        singee_manifest_cli = Path("/Users/zhaoziqian/singee/ops/manifest.py")
+        if singee_manifest_cli.is_file():
+            res = subprocess.run(
+                [sys.executable, str(singee_manifest_cli), "verify-model-manifest", "--manifest", str(manifest_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert res.returncode == 0, f"Singee manifest check failed: {res.stdout}\n{res.stderr}"
+
+
+if __name__ == "__main__":
+    test_feature_extractor_shapes_and_ref_mask()
+    print("[PASS] test_feature_extractor_shapes_and_ref_mask")
+    test_model_param_count_and_bounds()
+    print("[PASS] test_model_param_count_and_bounds")
+    test_diff_console_forward_and_backward_cpu()
+    print("[PASS] test_diff_console_forward_and_backward_cpu")
+    test_onnx_export_and_manifest_schema()
+    print("[PASS] test_onnx_export_and_manifest_schema")
+    print("ALL VOXGLUE SMOKE TESTS PASSED")

@@ -1,0 +1,38 @@
+# Python caches & packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.venv/
+build/
+dist/
+
+# Local data, training runs, and checkpoints (never commit)
+datasets/
+runs/
+checkpoints/
+artifacts/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
+*.aimodel
+*.aimodelc
+*.mlpackage
+*.mlmodelc
+
+# Audio and archives
+*.wav
+*.flac
+*.mp3
+*.mp4
+*.stem.mp4
+*.zip
+*.tar.gz
+
+# OS / editor
+.DS_Store
+.ipynb_checkpoints/

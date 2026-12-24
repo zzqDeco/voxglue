@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "voxglue"
+version = "0.1.0"
+description = "Differentiable neural automatic mixing controller for vocal and accompaniment stems"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+authors = [{ name = "VoxGlue Contributors" }]
+dependencies = [
+    "torch>=2.2",
+    "torchaudio>=2.2",
+    "numpy>=1.24",
+    "pyyaml>=6.0",
+    "onnx>=1.15",
+    "soundfile>=0.12",
+    "tqdm>=4.66",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "onnxruntime>=1.18"]
+coreai = ["coreai-core", "coreai-torch"]
+
+[project.scripts]
+voxglue-train = "voxglue.train:main"
+voxglue-export = "voxglue.export:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

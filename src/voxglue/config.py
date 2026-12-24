@@ -1,0 +1,211 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Configuration schema and serialization helpers for VoxGlue."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+DEFAULT_VOCAL_EQ_CENTERS_HZ: tuple[float, ...] = (
+    80.0,
+    140.0,
+    250.0,
+    420.0,
+    700.0,
+    1150.0,
+    1850.0,
+    2900.0,
+    4500.0,
+    7000.0,
+    10500.0,
+    14000.0,
+)
+
+DEFAULT_BGM_MID_CUT_CENTERS_HZ: tuple[float, ...] = (
+    280.0,
+    460.0,
+    750.0,
+    1200.0,
+    1950.0,
+    3000.0,
+    4400.0,
+    6000.0,
+)
+
+
+@dataclass
+class AudioConfig:
+    sample_rate_hz: int = 48_000
+    n_fft: int = 2048
+    hop_length: int = 960
+    window_frames: int = 500
+    overlap_frames: int = 100
+    num_erb_bands: int = 64
+    bgm_mid_erb_bands: int = 48
+    bgm_side_erb_bands: int = 16
+    vocal_eq_pool_factor: int = 20
+
+    @property
+    def window_samples(self) -> int:
+        return self.window_frames * self.hop_length
+
+    @property
+    def n_freqs(self) -> int:
+        return self.n_fft // 2 + 1
+
+    @property
+    def vocal_feat_dim(self) -> int:
+        # 64 log-ERB + RMS + crest + log-F0 + voicing_conf
+        return self.num_erb_bands + 4
+
+    @property
+    def bgm_feat_dim(self) -> int:
+        # 48 Mid ERB + 16 Side ERB + short-term loudness + crest
+        return self.bgm_mid_erb_bands + self.bgm_side_erb_bands + 2
+
+    @property
+    def ref_feat_dim(self) -> int:
+        # 64 log-ERB + reverb tail ratio + has_ref flag
+        return self.num_erb_bands + 2
+
+    @property
+    def total_feat_dim(self) -> int:
+        return self.vocal_feat_dim + self.bgm_feat_dim + self.ref_feat_dim
+
+    @property
+    def vocal_eq_frames(self) -> int:
+        return self.window_frames // self.vocal_eq_pool_factor
+
+
+@dataclass
+class BandsConfig:
+    vocal_eq_centers_hz: list[float] = field(
+        default_factory=lambda: list(DEFAULT_VOCAL_EQ_CENTERS_HZ)
+    )
+    bgm_mid_cut_centers_hz: list[float] = field(
+        default_factory=lambda: list(DEFAULT_BGM_MID_CUT_CENTERS_HZ)
+    )
+
+
+@dataclass
+class ModelConfig:
+    d_model: int = 160
+    n_heads: int = 4
+    n_blocks: int = 4
+    dropout: float = 0.1
+    rider_max_db: float = 6.0
+    vocal_eq_max_db: float = 8.0
+    bgm_mid_cut_max_db: float = 4.5
+    num_global_params: int = 10
+
+
+@dataclass
+class LossWeights:
+    mix_stft: float = 1.0
+    mid_side_stft: float = 0.6
+    vocal_stft: float = 0.5
+    loudness: float = 0.4
+    smoothness: float = 0.05
+
+
+@dataclass
+class TrainingConfig:
+    batch_size: int = 12
+    lr: float = 3.0e-4
+    weight_decay: float = 1.0e-4
+    epochs: int = 60
+    ref_dropout_prob: float = 0.5
+    min_ref_separation_sec: float = 20.0
+    min_vocal_rms_dbfs: float = -42.0
+    chunks_per_track_epoch: int = 12
+    val_chunks_per_track: int = 4
+    grad_clip_norm: float = 2.0
+    loss_weights: LossWeights = field(default_factory=LossWeights)
+
+
+@dataclass
+class VoxGlueConfig:
+    pack_id: str = "mix-voxglue-v1"
+    version: str = "0.1.0"
+    audio: AudioConfig = field(default_factory=AudioConfig)
+    bands: BandsConfig = field(default_factory=BandsConfig)
+    model: ModelConfig = field(default_factory=ModelConfig)
+    training: TrainingConfig = field(default_factory=TrainingConfig)
+
+    @classmethod
+    def from_yaml(cls, path: str | Path) -> VoxGlueConfig:
+        raw: dict[str, Any] = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+        return cls.from_dict(raw)
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> VoxGlueConfig:
+        audio_raw = raw.get("audio", {}) or {}
+        bands_raw = raw.get("bands", {}) or {}
+        model_raw = raw.get("model", {}) or {}
+        train_raw = dict(raw.get("training", {}) or {})
+        loss_raw = train_raw.pop("loss_weights", {}) or {}
+        return cls(
+            pack_id=str(raw.get("pack_id", "mix-voxglue-v1")),
+            version=str(raw.get("version", "0.1.0")),
+            audio=AudioConfig(**audio_raw),
+            bands=BandsConfig(**bands_raw),
+            model=ModelConfig(**model_raw),
+            training=TrainingConfig(loss_weights=LossWeights(**loss_raw), **train_raw),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    def to_yaml(self, path: str | Path) -> None:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(yaml.safe_dump(self.to_dict(), sort_keys=False), encoding="utf-8")
+
+    def to_runtime_json(self, path: str | Path) -> dict[str, Any]:
+        """Writes `voxglue_config.json` consumed by host-app inference adapters."""
+        payload: dict[str, Any] = {
+            "schemaVersion": 1,
+            "packId": self.pack_id,
+            "version": self.version,
+            "sampleRateHz": self.audio.sample_rate_hz,
+            "nFft": self.audio.n_fft,
+            "hopLength": self.audio.hop_length,
+            "frameRateHz": self.audio.sample_rate_hz / self.audio.hop_length,
+            "windowFrames": self.audio.window_frames,
+            "overlapFrames": self.audio.overlap_frames,
+            "numErbBands": self.audio.num_erb_bands,
+            "bgmMidErbBands": self.audio.bgm_mid_erb_bands,
+            "bgmSideErbBands": self.audio.bgm_side_erb_bands,
+            "inputFeatureDim": self.audio.total_feat_dim,
+            "inputTensorName": "features",
+            "inputShape": [1, self.audio.window_frames, self.audio.total_feat_dim],
+            "vocalEqFrames": self.audio.vocal_eq_frames,
+            "vocalEqPoolFactor": self.audio.vocal_eq_pool_factor,
+            "vocalEqCentersHz": self.bands.vocal_eq_centers_hz,
+            "bgmMidCutCentersHz": self.bands.bgm_mid_cut_centers_hz,
+            "outputRanges": {
+                "riderDb": [-self.model.rider_max_db, self.model.rider_max_db],
+                "vocalEqDb": [-self.model.vocal_eq_max_db, self.model.vocal_eq_max_db],
+                "bgmMidCutDb": [0.0, self.model.bgm_mid_cut_max_db],
+                "globalParams": [
+                    {"name": "vocal_gain_db", "range": [-12.0, 12.0]},
+                    {"name": "bgm_gain_db", "range": [-12.0, 12.0]},
+                    {"name": "comp_thresh_db", "range": [-28.0, -10.0]},
+                    {"name": "comp_ratio", "range": [1.5, 5.0]},
+                    {"name": "comp_attack_ms", "range": [3.0, 30.0]},
+                    {"name": "comp_release_ms", "range": [40.0, 220.0]},
+                    {"name": "er_send", "range": [0.0, 0.35]},
+                    {"name": "reverb_send", "range": [0.0, 0.50]},
+                    {"name": "reverb_rt60_s", "range": [0.4, 2.4]},
+                    {"name": "reverb_damp_ratio", "range": [0.2, 0.9]},
+                ],
+            },
+        }
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        return payload
