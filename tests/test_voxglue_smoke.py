@@ -13,7 +13,7 @@ import torch
 
 from voxglue.config import VoxGlueConfig
 from voxglue.datasets import CachedTrack, TrackEntry, VoxGlueMultitrackDataset, compute_active_starts
-from voxglue.degradation import DryVocalDegrader
+from voxglue.degradation import DryVocalDegrader, apply_covariant_gain_aug
 from voxglue.dfnet3_enhancer import (
     DF3_FFT_SIZE,
     build_vorbis_window,
@@ -274,6 +274,56 @@ def test_dfnet3_vorbis_roundtrip_and_profile_config() -> None:
             assert res.returncode == 0, f"Singee manifest check failed: {res.stdout}\n{res.stderr}"
 
 
+def test_covariant_gain_aug_and_dfnet3_v2_config() -> None:
+    torch.manual_seed(7)
+    bgm = torch.randn(4, 2, 1024) * 0.25
+    voc_t = torch.randn(4, 2, 1024) * 0.20
+    mix_t = bgm + voc_t
+    # Normalize each item <= 0.72 peak, then push item 0 near ceiling (0.96) to exercise clamp
+    for i in range(4):
+        p = float(mix_t[i].abs().max().item())
+        target_p = 0.96 if i == 0 else 0.70
+        s = target_p / max(p, 1e-4)
+        bgm[i] *= s
+        voc_t[i] *= s
+        mix_t[i] *= s
+
+    bgm_a, voc_a, mix_a = apply_covariant_gain_aug(bgm, voc_t, mix_t, span_db=2.5)
+    assert mix_a.abs().max() <= 0.98 + 1e-5, f"mix peak exceeded 0.98: {mix_a.abs().max()}"
+    assert torch.allclose(mix_a, bgm_a + voc_a, atol=1e-5)
+    # Ratios preserved exactly per batch item
+    for i in range(4):
+        scale_b = float((bgm_a[i].abs().mean() / bgm[i].abs().mean()).item())
+        scale_v = float((voc_a[i].abs().mean() / voc_t[i].abs().mean()).item())
+        scale_m = float((mix_a[i].abs().mean() / mix_t[i].abs().mean()).item())
+        assert abs(scale_b - scale_v) < 1e-5 and abs(scale_b - scale_m) < 1e-5
+
+    cfg_path = Path(__file__).resolve().parents[1] / "configs" / "voxglue_dfnet3_v2.yaml"
+    cfg = VoxGlueConfig.from_yaml(cfg_path)
+    assert cfg.pack_id == "mix-voxglue-dfnet3-v2"
+    assert cfg.version == "0.2.0"
+    assert cfg.training.vocal_profile == "dfnet3"
+    assert cfg.training.bgm_gain_aug_db == 2.5
+    assert cfg.training.epochs == 25
+    assert cfg.training.loss_weights.vocal_stft == 0.30
+    assert cfg.training.loss_weights.loudness == 0.50
+    assert cfg.training.loss_weights.smoothness == 0.15
+
+    model = VoxGlueNet(cfg)
+    with tempfile.TemporaryDirectory(prefix="voxglue-df3-v2-export-") as tmp:
+        pack_dir = export_pack(model, cfg, out_dir=tmp, fmt="onnx")
+        manifest_path = pack_dir / "model-manifest.json"
+        singee_manifest_cli = Path("/Users/zhaoziqian/singee/ops/manifest.py")
+        if singee_manifest_cli.is_file():
+            res = subprocess.run(
+                [sys.executable, str(singee_manifest_cli), "verify-model-manifest", "--manifest", str(manifest_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert res.returncode == 0, f"Singee manifest check failed: {res.stdout}\n{res.stderr}"
+
+
 if __name__ == "__main__":
     test_feature_extractor_shapes_and_ref_mask()
     print("[PASS] test_feature_extractor_shapes_and_ref_mask")
@@ -287,6 +337,8 @@ if __name__ == "__main__":
     print("[PASS] test_ram_cache_dataset_slicing")
     test_dfnet3_vorbis_roundtrip_and_profile_config()
     print("[PASS] test_dfnet3_vorbis_roundtrip_and_profile_config")
+    test_covariant_gain_aug_and_dfnet3_v2_config()
+    print("[PASS] test_covariant_gain_aug_and_dfnet3_v2_config")
     test_onnx_export_and_manifest_schema()
     print("[PASS] test_onnx_export_and_manifest_schema")
     print("ALL VOXGLUE SMOKE TESTS PASSED")

@@ -133,3 +133,32 @@ class DryVocalDegrader(nn.Module):
 
         peak = x.abs().amax(dim=-1, keepdim=True).clamp_min(1.0)
         return torch.where(peak > 0.98, x * (0.98 / peak), x)
+
+
+@torch.no_grad()
+def apply_covariant_gain_aug(
+    bgm_stereo: torch.Tensor,
+    vocal_target_stereo: torch.Tensor,
+    mix_target: torch.Tensor,
+    span_db: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Applies identical joint dB gain scaling to BGM, vocal target, and mix target.
+
+    Preserves the exact vocal-to-BGM loudness ratio and keeps `bgm_stereo` as a physically
+    consistent loudness anchor while clamping upward gain to avoid clipping `mix_target` above
+    `0.98` (below `DiffVoxConsole`'s `-1 dBFS` soft limiter ceiling).
+    """
+    if span_db <= 0.0:
+        return bgm_stereo, vocal_target_stereo, mix_target
+    joint_db = torch.empty(
+        bgm_stereo.shape[0], 1, 1, device=bgm_stereo.device, dtype=bgm_stereo.dtype
+    ).uniform_(-span_db, span_db)
+    raw_scale = torch.pow(10.0, joint_db / 20.0)
+    mix_peak = mix_target.abs().amax(dim=(1, 2), keepdim=True).clamp_min(1e-4)
+    max_scale = (0.98 / mix_peak).clamp_min(1.0)
+    joint_scale = torch.minimum(raw_scale, max_scale)
+    return (
+        bgm_stereo * joint_scale,
+        vocal_target_stereo * joint_scale,
+        mix_target * joint_scale,
+    )

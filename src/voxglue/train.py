@@ -24,7 +24,7 @@ from voxglue.datasets import (
     prepare_musdb18,
     scan_multitrack_directory,
 )
-from voxglue.degradation import DryVocalDegrader
+from voxglue.degradation import DryVocalDegrader, apply_covariant_gain_aug
 from voxglue.dfnet3_enhancer import prepare_dfnet3_stems_for_directory
 from voxglue.dsp import DiffVoxConsole
 from voxglue.export import export_pack
@@ -294,13 +294,12 @@ def run_training(args: argparse.Namespace) -> None:
             ref_vocal = batch["ref_vocal_mono"].to(device, non_blocking=True)
             has_ref = batch["has_ref"].to(device, non_blocking=True)
 
-            # Symmetric input-only BGM loudness augmentation (±span dB): teaches bgm_gain_db
-            # to normalize arbitrary accompaniment loudnesses without corrupting studio mix balance.
+            # Gain-covariant joint scaling (±span dB) applied identically to BGM, vocal target,
+            # and mix target so BGM stays a physically exact loudness anchor.
             if bgm_aug_span > 0.0:
-                bgm_db = torch.empty(
-                    bgm_stereo.shape[0], 1, 1, device=device, dtype=bgm_stereo.dtype
-                ).uniform_(-bgm_aug_span, bgm_aug_span)
-                bgm_stereo = bgm_stereo * torch.pow(10.0, bgm_db / 20.0)
+                bgm_stereo, vocal_target_stereo, mix_target = apply_covariant_gain_aug(
+                    bgm_stereo, vocal_target_stereo, mix_target, bgm_aug_span
+                )
 
             vocal_dry = degrader(vocal_clean_mono)
             features = extractor.extract(vocal_dry, bgm_stereo, ref_vocal, has_ref)
