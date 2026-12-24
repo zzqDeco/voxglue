@@ -255,3 +255,99 @@ def apply_covariant_varispeed(
     )  # (7, need)
     resampled = _windowed_sinc_resample_1d(stacked, target_samples)
     return resampled[0], resampled[1:3], resampled[3:5], resampled[5:7]
+
+
+@torch.no_grad()
+def apply_covariant_varispeed_batch(
+    vocal_mono: torch.Tensor,
+    vocal_target_stereo: torch.Tensor,
+    bgm_stereo: torch.Tensor,
+    mix_target: torch.Tensor,
+    max_semitones: float,
+    target_samples: int = 480_000,
+    half_taps: int = 8,
+    deterministic: bool = False,
+    rng: torch.Generator | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Batched GPU/CPU 16-tap Hann-windowed sinc covariant varispeed supporting `int16` or float inputs.
+
+    Accepts `(B, L)`, `(B, 2, L)`, `(B, 2, L)`, `(B, 2, L)` and returns float32 slices of exact length
+    `target_samples` with identical pitch/rate shift across all 7 channels per batch item.
+    """
+    bsz = vocal_mono.shape[0]
+    l_in = min(
+        vocal_mono.shape[-1],
+        vocal_target_stereo.shape[-1],
+        bgm_stereo.shape[-1],
+        mix_target.shape[-1],
+    )
+    stacked = torch.cat(
+        [
+            vocal_mono[:, :l_in].unsqueeze(1),
+            vocal_target_stereo[:, :, :l_in],
+            bgm_stereo[:, :, :l_in],
+            mix_target[:, :, :l_in],
+        ],
+        dim=1,
+    )  # (B, 7, L)
+    if stacked.dtype == torch.int16:
+        stacked = stacked.to(torch.float32) * (1.0 / 32767.0)
+    else:
+        stacked = stacked.float()
+
+    device = stacked.device
+    if deterministic or max_semitones <= 0.0 or l_in <= target_samples:
+        if l_in < target_samples:
+            out = torch.nn.functional.pad(stacked, (0, target_samples - l_in))
+        elif deterministic or l_in == target_samples:
+            out = stacked[:, :, :target_samples]
+        else:
+            max_off = l_in - target_samples
+            starts = torch.floor(
+                torch.rand((bsz, 1), device=device, dtype=torch.float32, generator=rng) * float(max_off + 1)
+            ).to(torch.long).clamp(0, max_off)
+            idx = starts + torch.arange(target_samples, device=device, dtype=torch.long).unsqueeze(0)
+            out = torch.gather(stacked, dim=2, index=idx.unsqueeze(1).expand(bsz, 7, target_samples))
+        return out[:, 0, :], out[:, 1:3, :], out[:, 3:5, :], out[:, 5:7, :]
+
+    u = torch.rand((bsz,), device=device, dtype=torch.float32, generator=rng)
+    semi = (2.0 * u - 1.0) * float(max_semitones)
+    rate = torch.pow(2.0, semi / 12.0)
+    need = (float(target_samples) * rate).round().clamp(64.0, float(l_in))
+    max_start = (float(l_in) - need).clamp_min(0.0)
+    u_start = torch.rand((bsz,), device=device, dtype=torch.float32, generator=rng)
+    start = torch.floor(u_start * (max_start + 1.0)).clamp(min=0.0)
+
+    ratio = (need - 1.0) / float(max(1, target_samples - 1))  # (B,)
+    ratio_col = ratio.unsqueeze(1)  # (B, 1)
+    cutoff = torch.clamp(1.0 / ratio.clamp_min(1e-6), max=1.0).view(bsz, 1, 1)
+
+    offsets = torch.arange(-half_taps + 1, half_taps + 1, device=device, dtype=torch.long)  # (2K,)
+    offsets_v = offsets.view(1, 1, -1)
+    offsets_f = offsets.to(torch.float32).view(1, 1, -1)
+    two_k = int(offsets.numel())
+
+    out = torch.empty((bsz, 7, target_samples), device=device, dtype=torch.float32)
+    start_i = start.to(torch.long).unsqueeze(1)  # (B, 1)
+    step = 65_536
+    for s0 in range(0, target_samples, step):
+        s1 = min(target_samples, s0 + step)
+        clen = s1 - s0
+        t_grid = torch.arange(s0, s1, device=device, dtype=torch.float32).unsqueeze(0)  # (1, clen)
+        pos_rel = t_grid * ratio_col  # (B, clen)
+        center_rel = torch.floor(pos_rel).to(torch.long)
+        frac = pos_rel - center_rel.to(torch.float32)
+        center = start_i + center_rel
+
+        idx = (center.unsqueeze(-1) + offsets_v).clamp(0, l_in - 1)  # (B, clen, 2K)
+        dt = offsets_f - frac.unsqueeze(-1)  # (B, clen, 2K)
+        sinc = torch.sinc(dt * cutoff)
+        win = 0.5 * (1.0 + torch.cos(math.pi * dt / float(half_taps))) * (dt.abs() <= float(half_taps))
+        w = sinc * win
+        w = w / w.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+
+        idx_flat = idx.reshape(bsz, 1, clen * two_k).expand(bsz, 7, clen * two_k)
+        gathered = torch.gather(stacked, dim=2, index=idx_flat).view(bsz, 7, clen, two_k)
+        out[:, :, s0:s1] = (gathered * w.unsqueeze(1)).sum(dim=-1)
+
+    return out[:, 0, :], out[:, 1:3, :], out[:, 3:5, :], out[:, 5:7, :]

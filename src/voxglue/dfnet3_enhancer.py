@@ -149,6 +149,120 @@ def extract_df3_features(
     return torch.from_numpy(feat_erb_pad), torch.from_numpy(feat_spec_pad)
 
 
+def _build_erb_fb_matrix(erb_widths: tuple[int, ...] = DF3_ERB_WIDTHS) -> torch.Tensor:
+    """Builds `(481, 32)` float32 matrix mapping linear power spectrum bins to ERB band averages."""
+    n_bins = sum(erb_widths)
+    fb = torch.zeros((n_bins, len(erb_widths)), dtype=torch.float32)
+    cursor = 0
+    for b_idx, w in enumerate(erb_widths):
+        fb[cursor : cursor + w, b_idx] = 1.0 / float(w)
+        cursor += w
+    return fb
+
+
+def _parallel_ema_f64(
+    x: torch.Tensor,
+    init_state: torch.Tensor,
+    alpha: float = DF3_NORM_ALPHA,
+) -> torch.Tensor:
+    """Exact O(log T) Kogge-Stone parallel associative scan for 1-pole causal EMA on CPU or CUDA."""
+    x64 = x.to(torch.float64)
+    a = float(np.float32(alpha))
+    one_m = float(np.float32(1.0 - alpha))
+    u = x64 * one_m
+    u[:, 0, :] = u[:, 0, :] + a * init_state.to(device=x.device, dtype=torch.float64)
+    t_len = u.shape[1]
+    a_pow = a
+    step = 1
+    while step < t_len:
+        u = torch.cat([u[:, :step, :], u[:, step:, :] + a_pow * u[:, :-step, :]], dim=1)
+        a_pow = a_pow * a_pow
+        step <<= 1
+    return u.to(torch.float32)
+
+
+def vorbis_stft_analyze_batch(mono_batch: torch.Tensor, window: torch.Tensor) -> torch.Tensor:
+    """Batched `libDF`-exact Vorbis STFT mapping `(B, N)` -> `(B, num_frames, 481)` complex on device."""
+    bsz, orig_len = mono_batch.shape
+    fft_size = DF3_FFT_SIZE
+    hop_size = DF3_HOP_SIZE
+    padded_len = ((orig_len + fft_size + hop_size - 1) // hop_size) * hop_size
+    num_frames = padded_len // hop_size
+    padded = torch.zeros((bsz, hop_size + padded_len), dtype=torch.float32, device=mono_batch.device)
+    if orig_len > 0:
+        padded[:, hop_size : hop_size + orig_len] = mono_batch.float()
+    frames = padded.unfold(1, fft_size, hop_size)[:, :num_frames, :] * window.to(mono_batch.device)
+    wnorm = 1.0 / float(fft_size)
+    return torch.fft.rfft(frames, n=fft_size, dim=-1) * wnorm
+
+
+def vorbis_istft_synthesize_batch(
+    spec_batch: torch.Tensor, window: torch.Tensor, orig_len: int
+) -> torch.Tensor:
+    """Batched `libDF`-exact Vorbis synthesis mapping `(B, T, 481)` -> `(B, orig_len)` float32 on device."""
+    bsz, num_frames, _ = spec_batch.shape
+    fft_size = DF3_FFT_SIZE
+    hop_size = DF3_HOP_SIZE
+    frames_out = torch.fft.irfft(spec_batch * float(fft_size), n=fft_size, dim=-1) * window.to(spec_batch.device)
+    out = torch.zeros((bsz, (num_frames + 1) * hop_size), dtype=torch.float32, device=spec_batch.device)
+    out[:, : num_frames * hop_size] += frames_out[:, :, :hop_size].reshape(bsz, -1)
+    out[:, hop_size : (num_frames + 1) * hop_size] += frames_out[:, :, hop_size:].reshape(bsz, -1)
+    trimmed = out[:, hop_size : hop_size + orig_len]
+    if trimmed.shape[1] < orig_len:
+        trimmed = F.pad(trimmed, (0, orig_len - trimmed.shape[1]))
+    return torch.nan_to_num(trimmed, nan=0.0, posinf=0.0, neginf=0.0)
+
+
+def extract_df3_features_batch(
+    spec_batch: torch.Tensor,
+    erb_fb: torch.Tensor | None = None,
+    mean_init: torch.Tensor | None = None,
+    unit_init: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """GPU-native vectorized `libDF`-exact DF3 feature extractor for `(B, T, 481)` complex spectra.
+
+    Returns:
+      - `feat_erb_pad`:  `(B, 1, T + 2, 32)` on `spec_batch.device`
+      - `feat_spec_pad`: `(B, 2, T + 6, 96)` on `spec_batch.device`
+    """
+    dev = spec_batch.device
+    bsz, num_frames, _ = spec_batch.shape
+    fb = _build_erb_fb_matrix().to(dev) if erb_fb is None else erb_fb.to(dev)
+    m_init = (
+        torch.linspace(DF3_MEAN_INIT_MIN, DF3_MEAN_INIT_MAX, DF3_NB_ERB, dtype=torch.float32, device=dev)
+        if mean_init is None
+        else mean_init.to(dev)
+    )
+    u_init = (
+        torch.linspace(DF3_UNIT_INIT_MIN, DF3_UNIT_INIT_MAX, DF3_NB_DF, dtype=torch.float32, device=dev)
+        if unit_init is None
+        else unit_init.to(dev)
+    )
+
+    power = spec_batch.real.square() + spec_batch.imag.square()
+    band_db = torch.log10(torch.matmul(power, fb) + 1e-10) * 10.0
+    mean_seq = _parallel_ema_f64(band_db, m_init, DF3_NORM_ALPHA)
+    raw_erb = (band_db - mean_seq) * (1.0 / 40.0)
+
+    low_re = spec_batch.real[:, :, :DF3_NB_DF]
+    low_im = spec_batch.imag[:, :, :DF3_NB_DF]
+    low_mag = torch.hypot(low_re, low_im)
+    unit_seq = _parallel_ema_f64(low_mag, u_init, DF3_NORM_ALPHA)
+    inv_sqrt = torch.rsqrt(unit_seq.clamp_min(1e-20))
+    raw_re = low_re * inv_sqrt
+    raw_im = low_im * inv_sqrt
+
+    la = DF3_CONV_LOOKAHEAD
+    feat_erb_pad = torch.zeros((bsz, 1, num_frames + 2, DF3_NB_ERB), dtype=torch.float32, device=dev)
+    feat_spec_pad = torch.zeros((bsz, 2, num_frames + 6, DF3_NB_DF), dtype=torch.float32, device=dev)
+    if num_frames > la:
+        n_valid = num_frames - la
+        feat_erb_pad[:, 0, 2 : 2 + n_valid, :] = raw_erb[:, la:, :]
+        feat_spec_pad[:, 0, 6 : 6 + n_valid, :] = raw_re[:, la:, :]
+        feat_spec_pad[:, 1, 6 : 6 + n_valid, :] = raw_im[:, la:, :]
+    return feat_erb_pad, feat_spec_pad
+
+
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -339,11 +453,12 @@ class DFNet3FullTrackModel(nn.Module):
         self.df_out = _GroupedLinear(sd["df_dec.df_out.0.weight"])
 
     @torch.no_grad()
-    def forward(
+    def forward_batch(
         self,
         feat_erb_pad: torch.Tensor,
         feat_spec_pad: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        bsz = feat_erb_pad.shape[0]
         t_steps = feat_erb_pad.shape[2] - 2
         e0 = self.erb_conv0(feat_erb_pad)
         e1 = self.erb_conv1(e0)
@@ -353,24 +468,33 @@ class DFNet3FullTrackModel(nn.Module):
         c0_ext = self.df_conv0(feat_spec_pad)
         c0 = c0_ext[:, :, 4:, :]
         c1 = self.df_conv1(c0)
-        cemb = F.relu(self.df_fc_emb(c1.permute(0, 2, 3, 1).reshape(1, t_steps, 48 * 64)))
+        cemb = F.relu(self.df_fc_emb(c1.permute(0, 2, 3, 1).reshape(bsz, t_steps, 48 * 64)))
 
-        emb = e3.permute(0, 2, 3, 1).reshape(1, t_steps, 8 * 64) + cemb
+        emb = e3.permute(0, 2, 3, 1).reshape(bsz, t_steps, 8 * 64) + cemb
         emb_g, _ = self.enc_gru(F.relu(self.enc_lin_in(emb)))
         emb = F.relu(self.enc_lin_out(emb_g))
 
         ed_g, _ = self.erb_gru(F.relu(self.erb_lin_in(emb)))
-        ed_emb = F.relu(self.erb_lin_out(ed_g)).view(1, t_steps, 8, 64).permute(0, 3, 1, 2)
+        ed_emb = F.relu(self.erb_lin_out(ed_g)).view(bsz, t_steps, 8, 64).permute(0, 3, 1, 2)
         d3 = self.convt3(self.conv3p(e3) + ed_emb)
         d2 = self.convt2(self.conv2p(e2) + d3)
         d1 = self.convt1(self.conv1p(e1) + d2)
-        erb_mask = self.conv0_out(self.conv0p(e0) + d1).squeeze(0).squeeze(0)  # (T, 32)
+        erb_mask = self.conv0_out(self.conv0p(e0) + d1).squeeze(1)  # (B, T, 32)
 
         dd_g, _ = self.df_gru(F.relu(self.df_lin_in(emb)))
         dd_c = dd_g + self.df_skip(emb)
         c0p = self.df_convp(c0_ext).permute(0, 2, 3, 1)
-        df_coefs = (torch.tanh(self.df_out(dd_c)).view(1, t_steps, DF3_NB_DF, 10) + c0p).squeeze(0)  # (T, 96, 10)
+        df_coefs = torch.tanh(self.df_out(dd_c)).view(bsz, t_steps, DF3_NB_DF, 10) + c0p  # (B, T, 96, 10)
         return erb_mask, df_coefs
+
+    @torch.no_grad()
+    def forward(
+        self,
+        feat_erb_pad: torch.Tensor,
+        feat_spec_pad: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        erb_mask, df_coefs = self.forward_batch(feat_erb_pad, feat_spec_pad)
+        return erb_mask.squeeze(0), df_coefs.squeeze(0)
 
 
 class DFNet3Enhancer:
@@ -386,6 +510,56 @@ class DFNet3Enhancer:
         for idx, w in enumerate(DF3_ERB_WIDTHS):
             band_of_bin.extend([idx] * w)
         self.high_band_idx = torch.tensor(band_of_bin[DF3_NB_DF:], dtype=torch.long)
+        self.window_dev = self.window.to(self.device)
+        self.high_band_idx_dev = self.high_band_idx.to(self.device)
+        self.erb_fb_dev = _build_erb_fb_matrix().to(self.device)
+        self.mean_init_dev = torch.linspace(
+            DF3_MEAN_INIT_MIN, DF3_MEAN_INIT_MAX, DF3_NB_ERB, dtype=torch.float32, device=self.device
+        )
+        self.unit_init_dev = torch.linspace(
+            DF3_UNIT_INIT_MIN, DF3_UNIT_INIT_MAX, DF3_NB_DF, dtype=torch.float32, device=self.device
+        )
+
+    @torch.no_grad()
+    def enhance_batch(self, mono_batch_48k: torch.Tensor) -> torch.Tensor:
+        """Runs exact 48 kHz DeepFilterNet3 enhancement on a batch `(B, N)` entirely on `self.device`."""
+        bsz, orig_len = mono_batch_48k.shape
+        if bsz == 0 or orig_len == 0:
+            return mono_batch_48k.to(self.device, dtype=torch.float32).clone()
+
+        x = mono_batch_48k.to(self.device, dtype=torch.float32, non_blocking=True)
+        peaks = x.abs().amax(dim=-1, keepdim=True)
+        finite = torch.isfinite(peaks)
+        need_gain = finite & (peaks >= 1e-4) & (peaks < 0.5)
+        pre_gain = torch.where(
+            need_gain,
+            (0.5 / peaks.clamp_min(1e-4)).clamp_max(16.0),
+            torch.ones_like(peaks),
+        )
+        scaled = x * pre_gain
+
+        spec_b = vorbis_stft_analyze_batch(scaled, self.window_dev)  # (B, T, 481) complex
+        feat_erb_pad, feat_spec_pad = extract_df3_features_batch(
+            spec_b,
+            erb_fb=self.erb_fb_dev,
+            mean_init=self.mean_init_dev,
+            unit_init=self.unit_init_dev,
+        )
+        erb_mask, df_coefs = self.model.forward_batch(feat_erb_pad, feat_spec_pad)
+        erb_mask = erb_mask.clamp(0.0, 1.0)
+
+        # Batched 5-tap complex Deep Filtering on bins [0 .. 96) directly on GPU
+        spec_low_pad = F.pad(spec_b[:, :, :DF3_NB_DF], (0, 0, 2, 2))
+        spec_win = spec_low_pad.unfold(1, DF3_ORDER, 1)  # (B, T, 96, 5) complex
+        coefs_c = torch.complex(df_coefs[..., 0::2], df_coefs[..., 1::2])  # (B, T, 96, 5)
+        out_low = (spec_win * coefs_c).sum(dim=-1)
+
+        high_gains = erb_mask[:, :, self.high_band_idx_dev]
+        out_high = spec_b[:, :, DF3_NB_DF:] * high_gains
+        out_spec = torch.cat([out_low, out_high], dim=-1)
+
+        enhanced = vorbis_istft_synthesize_batch(out_spec, self.window_dev, orig_len)
+        return enhanced * (1.0 / pre_gain)
 
     @torch.no_grad()
     def enhance_mono(self, mono_48k: torch.Tensor) -> torch.Tensor:
@@ -479,6 +653,86 @@ def simulate_pre_dfnet3_capture(
     peak = float(x.abs().max().item())
     if peak > 0.98:
         x = x * (0.98 / peak)
+    return x
+
+
+@torch.no_grad()
+def simulate_pre_dfnet3_capture_batch(
+    vocal_batch: torch.Tensor,
+    bgm_batch: torch.Tensor,
+    sr: int,
+    seeds: list[int],
+    device: torch.device | str | None = None,
+) -> torch.Tensor:
+    """Batched GPU-native realistic pre-DFNet3 capture simulation over `(B, N)` mono windows."""
+    dev = torch.device(device) if device is not None else vocal_batch.device
+    bsz, n = vocal_batch.shape
+    if bsz == 0 or n == 0:
+        return vocal_batch.to(dev, dtype=torch.float32).clone()
+
+    x = vocal_batch.to(dev, dtype=torch.float32, non_blocking=True).clone()
+    bgm = bgm_batch.to(dev, dtype=torch.float32, non_blocking=True)
+
+    tilt_dbs: list[float] = []
+    hi_cut_hzs: list[float] = []
+    hi_cut_dbs: list[float] = []
+    delay_samples_list: list[int] = []
+    tap_gains: list[float] = []
+    bleed_dbs: list[float] = []
+    noise_dbs: list[float] = []
+    for seed in seeds:
+        rng = np.random.default_rng(int(seed))
+        tilt_dbs.append(float(rng.uniform(-3.5, 3.5)))
+        hi_cut_hzs.append(float(rng.uniform(7500.0, 14000.0)))
+        hi_cut_dbs.append(float(rng.uniform(0.0, 5.0)))
+        delay_samples_list.append(int(rng.integers(int(0.002 * sr), int(0.012 * sr))))
+        tap_gains.append(float(rng.uniform(0.06, 0.18)) * (1.0 if rng.random() > 0.5 else -1.0))
+        bleed_dbs.append(float(rng.uniform(-34.0, -21.0)))
+        noise_dbs.append(float(rng.uniform(-40.0, -27.0)))
+
+    # 1. Batched mic tilt & high-shelf rolloff on device
+    n_fft = 2048
+    hop = 512
+    win = torch.hann_window(n_fft, device=dev, dtype=torch.float32)
+    freqs = torch.linspace(0.0, float(sr) * 0.5, n_fft // 2 + 1, device=dev, dtype=torch.float32).unsqueeze(0)
+    log_f = torch.log2(freqs.clamp_min(20.0) / 1000.0)
+    tilt_t = torch.tensor(tilt_dbs, device=dev, dtype=torch.float32).unsqueeze(1)
+    hi_hz_t = torch.tensor(hi_cut_hzs, device=dev, dtype=torch.float32).unsqueeze(1)
+    hi_db_t = torch.tensor(hi_cut_dbs, device=dev, dtype=torch.float32).unsqueeze(1)
+    eq_db = (tilt_t * (log_f / 3.0) - hi_db_t * torch.sigmoid((freqs - hi_hz_t) / 1500.0)).clamp(-10.0, 8.0)
+    eq_lin = torch.pow(10.0, eq_db / 20.0).unsqueeze(-1)  # (B, F, 1)
+    sp = torch.stft(x, n_fft=n_fft, hop_length=hop, window=win, center=True, return_complex=True)
+    x = torch.istft(sp * eq_lin, n_fft=n_fft, hop_length=hop, window=win, center=True, length=n)
+
+    # 2. Per-item <12 ms near-field comb tap on device
+    x_ref = x.clone()
+    for i in range(bsz):
+        d = delay_samples_list[i]
+        if d < n:
+            x[i, d:] = x[i, d:] + tap_gains[i] * x_ref[i, :-d]
+
+    # 3. Batched accompaniment bleed + 1/f pink ambient noise on device
+    v_rms = x.square().mean(dim=-1, keepdim=True).sqrt()  # (B, 1)
+    active = v_rms > 1e-4
+    b_len = min(n, bgm.shape[-1])
+    b_rms = bgm[:, :b_len].square().mean(dim=-1, keepdim=True).sqrt()
+    bleed_lin = torch.pow(10.0, torch.tensor(bleed_dbs, device=dev, dtype=torch.float32).unsqueeze(1) / 20.0)
+    bleed_gain = torch.where(active & (b_rms > 1e-5), (v_rms / b_rms.clamp_min(1e-5)) * bleed_lin, torch.zeros_like(v_rms))
+    x[:, :b_len] = x[:, :b_len] + bleed_gain * bgm[:, :b_len]
+
+    gen = torch.Generator(device=dev)
+    gen.manual_seed(int(seeds[0] ^ 0x5A17) & 0x7FFFFFFF)
+    raw_noise = torch.randn((bsz, n), device=dev, dtype=torch.float32, generator=gen)
+    n_sp = torch.fft.rfft(raw_noise, dim=-1)
+    n_f = torch.linspace(1.0, float(sr) * 0.5, n_sp.shape[-1], device=dev, dtype=torch.float32).unsqueeze(0)
+    n_pink = torch.fft.irfft(n_sp / torch.sqrt(n_f / 200.0).clamp_min(1.0), n=n, dim=-1)
+    n_rms = n_pink.square().mean(dim=-1, keepdim=True).sqrt()
+    noise_lin = torch.pow(10.0, torch.tensor(noise_dbs, device=dev, dtype=torch.float32).unsqueeze(1) / 20.0)
+    noise_gain = torch.where(active & (n_rms > 1e-7), (v_rms / n_rms.clamp_min(1e-7)) * noise_lin, torch.zeros_like(v_rms))
+    x = x + n_pink * noise_gain
+
+    peaks = x.abs().amax(dim=-1, keepdim=True)
+    x = torch.where(peaks > 0.98, x * (0.98 / peaks.clamp_min(0.98)), x)
     return x
 
 

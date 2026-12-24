@@ -18,9 +18,13 @@ from voxglue.dfnet3_enhancer import (
     DF3_FFT_SIZE,
     build_vorbis_window,
     extract_df3_features,
+    extract_df3_features_batch,
     simulate_pre_dfnet3_capture,
+    simulate_pre_dfnet3_capture_batch,
     vorbis_istft_synthesize,
+    vorbis_istft_synthesize_batch,
     vorbis_stft_analyze,
+    vorbis_stft_analyze_batch,
 )
 from voxglue.dsp import DiffVoxConsole
 from voxglue.export import export_pack
@@ -218,10 +222,23 @@ def test_dfnet3_vorbis_roundtrip_and_profile_config() -> None:
     assert feat_spec.shape == (1, 2, spec.shape[0] + 6, 96)
     assert torch.isfinite(feat_erb).all() and torch.isfinite(feat_spec).all()
 
-    # Pre-DFNet3 capture simulation finite & bounded
+    # Batched vectorized STFT / parallel EMA feature extractor / iSTFT exact equivalence (< 1e-5)
+    sig_b = torch.stack([sig, torch.randn(48_000) * 0.18], dim=0)
+    spec_b = vorbis_stft_analyze_batch(sig_b, window)
+    assert float((spec_b[0] - spec).abs().max().item()) < 1e-6
+    fe_b, fs_b = extract_df3_features_batch(spec_b)
+    assert float((fe_b[0:1] - feat_erb).abs().max().item()) < 1e-5
+    assert float((fs_b[0:1] - feat_spec).abs().max().item()) < 1e-5
+    recon_b = vorbis_istft_synthesize_batch(spec_b, window, sig_b.shape[-1])
+    assert float((sig_b - recon_b).abs().max().item()) < 1e-5
+
+    # Pre-DFNet3 capture simulation (single & batched) finite & bounded
     bgm = torch.randn(48_000) * 0.15
     cap = simulate_pre_dfnet3_capture(sig, bgm, 48_000, seed=1234)
     assert cap.shape == sig.shape and torch.isfinite(cap).all() and float(cap.abs().max()) <= 0.99
+    bgm_b = torch.stack([bgm, torch.randn(48_000) * 0.12], dim=0)
+    cap_b = simulate_pre_dfnet3_capture_batch(sig_b, bgm_b, 48_000, seeds=[1234, 5678])
+    assert cap_b.shape == sig_b.shape and torch.isfinite(cap_b).all() and float(cap_b.abs().max()) <= 0.99
 
     # Atomic WAV write to .tmp suffix requires explicit format="WAV" (run when soundfile is installed)
     try:
@@ -324,6 +341,77 @@ def test_covariant_gain_aug_and_dfnet3_v2_config() -> None:
             assert res.returncode == 0, f"Singee manifest check failed: {res.stdout}\n{res.stderr}"
 
 
+def test_v3_shard_dataset_and_yaml_configs() -> None:
+    from voxglue.corpus_v3 import VoxGlueV3ShardDataset, _float_to_i16
+    from voxglue.roformer_separator import compute_vocal_quality_ratio
+
+    # Verify vocal quality gate accepts genuine singing and rejects silent/instrumental tracks
+    sr = 48_000
+    n_test = sr * 16
+    t_grid = torch.arange(n_test, dtype=torch.float32) / float(sr)
+    sing = (0.12 * torch.sin(2.0 * 3.14159 * 440.0 * t_grid)).unsqueeze(0).expand(2, -1)
+    bgm = torch.randn(2, n_test) * 0.08
+    assert compute_vocal_quality_ratio(sing, sing + bgm, sr=sr) > 0.9
+    assert compute_vocal_quality_ratio(torch.zeros_like(sing), bgm, sr=sr) == 0.0
+
+    # Verify int16 shard serialization + true/pseudo filtering + varispeed slicing
+    n_win = 57_600  # 1.2s compact window
+    n_out = 48_000  # 1.0s slice
+    v_clean = torch.randn(2, n_win) * 0.1
+    v_df3 = torch.randn(n_win) * 0.1
+    b_st = torch.randn(2, n_win) * 0.1
+    m_st = v_clean + b_st
+    windows = [
+        {
+            "track_uid": "musdb18hq/train/s1",
+            "is_true_stem": 1,
+            "mix_i16": _float_to_i16(m_st),
+            "bgm_i16": _float_to_i16(b_st),
+            "voc_clean_i16": _float_to_i16(v_clean),
+            "voc_df3_i16": _float_to_i16(v_df3),
+        },
+        {
+            "track_uid": "jamendo/999999",
+            "is_true_stem": 0,
+            "mix_i16": _float_to_i16(m_st),
+            "bgm_i16": _float_to_i16(b_st),
+            "voc_clean_i16": _float_to_i16(v_clean[:1]),
+            "voc_df3_i16": _float_to_i16(v_df3),
+        },
+    ]
+    with tempfile.TemporaryDirectory(prefix="voxglue-shard-test-") as tmp:
+        sp = Path(tmp) / "shard_0000.pt"
+        torch.save({"windows": windows, "shard_idx": 0}, sp)
+        ds_all = VoxGlueV3ShardDataset(
+            [sp], vocal_profile="dfnet3", target_samples=n_out, varispeed_semitones=1.5
+        )
+        assert len(ds_all) == 2
+        s0 = ds_all[0]
+        assert s0["vocal_mono"].shape == (n_out,) and s0["mix_stereo"].shape == (2, n_out)
+        assert float(s0["is_true_stem"].item()) == 1.0
+        assert float(ds_all[1]["is_true_stem"].item()) == 0.0
+
+        ds_true = VoxGlueV3ShardDataset(
+            [sp], vocal_profile="general", target_samples=n_out, true_stem_only=True, deterministic=True
+        )
+        assert len(ds_true) == 1 and float(ds_true[0]["is_true_stem"].item()) == 1.0
+
+    # Verify both v3 YAML configs parse cleanly and instantiate ~8.5M-9.1M MoE models
+    root = Path(__file__).resolve().parents[1]
+    for fname, expected_id, expected_prof in (
+        ("voxglue_v3_dfnet3.yaml", "mix-voxglue-dfnet3-v3", "dfnet3"),
+        ("voxglue_v3_general.yaml", "mix-voxglue-v3", "general"),
+    ):
+        cfg = VoxGlueConfig.from_yaml(root / "configs" / fname)
+        assert cfg.pack_id == expected_id
+        assert cfg.model.arch == "v3_moe"
+        assert cfg.audio.use_ref_stream is False
+        assert cfg.audio.total_feat_dim == 134
+        assert cfg.training.vocal_profile == expected_prof
+        assert cfg.training.varispeed_semitones == 1.5
+        assert cfg.training.stage2_true_stem_epochs == 6
+
+
 def test_v3_moe_8m_params_soft_em_and_onnx_export() -> None:
     cfg = VoxGlueConfig(
         pack_id="mix-voxglue-dfnet3-v3",
@@ -424,6 +512,248 @@ def test_v3_moe_8m_params_soft_em_and_onnx_export() -> None:
             assert res.returncode == 0, f"Singee manifest check failed: {res.stdout}\n{res.stderr}"
 
 
+def test_v3_shard_dataset_and_yaml_configs() -> None:
+    from voxglue.corpus_v3 import VoxGlueV3ShardDataset, _float_to_i16
+    from voxglue.roformer_separator import compute_vocal_quality_ratio
+
+    # Verify vocal quality gate accepts genuine singing and rejects silent/instrumental tracks
+    sr = 48_000
+    n_test = sr * 16
+    t_grid = torch.arange(n_test, dtype=torch.float32) / float(sr)
+    sing = (0.12 * torch.sin(2.0 * 3.14159 * 440.0 * t_grid)).unsqueeze(0).expand(2, -1)
+    bgm = torch.randn(2, n_test) * 0.08
+    assert compute_vocal_quality_ratio(sing, sing + bgm, sr=sr) > 0.9
+    assert compute_vocal_quality_ratio(torch.zeros_like(sing), bgm, sr=sr) == 0.0
+
+    # Verify int16 shard serialization + true/pseudo filtering + varispeed slicing
+    n_win = 57_600  # 1.2s compact window
+    n_out = 48_000  # 1.0s slice
+    v_clean = torch.randn(2, n_win) * 0.1
+    v_df3 = torch.randn(n_win) * 0.1
+    b_st = torch.randn(2, n_win) * 0.1
+    m_st = v_clean + b_st
+    windows = [
+        {
+            "track_uid": "musdb18hq/train/s1",
+            "is_true_stem": 1,
+            "mix_i16": _float_to_i16(m_st),
+            "bgm_i16": _float_to_i16(b_st),
+            "voc_clean_i16": _float_to_i16(v_clean),
+            "voc_df3_i16": _float_to_i16(v_df3),
+        },
+        {
+            "track_uid": "jamendo/999999",
+            "is_true_stem": 0,
+            "mix_i16": _float_to_i16(m_st),
+            "bgm_i16": _float_to_i16(b_st),
+            "voc_clean_i16": _float_to_i16(v_clean[:1]),
+            "voc_df3_i16": _float_to_i16(v_df3),
+        },
+    ]
+    with tempfile.TemporaryDirectory(prefix="voxglue-shard-test-") as tmp:
+        sp = Path(tmp) / "shard_0000.pt"
+        torch.save({"windows": windows, "shard_idx": 0}, sp)
+        ds_all = VoxGlueV3ShardDataset(
+            [sp], vocal_profile="dfnet3", target_samples=n_out, varispeed_semitones=1.5
+        )
+        assert len(ds_all) == 2
+        s0 = ds_all[0]
+        assert s0["vocal_mono"].shape == (n_out,) and s0["mix_stereo"].shape == (2, n_out)
+        assert float(s0["is_true_stem"].item()) == 1.0
+        assert float(ds_all[1]["is_true_stem"].item()) == 0.0
+
+        ds_true = VoxGlueV3ShardDataset(
+            [sp], vocal_profile="general", target_samples=n_out, true_stem_only=True, deterministic=True
+        )
+        assert len(ds_true) == 1 and float(ds_true[0]["is_true_stem"].item()) == 1.0
+
+    # Verify both v3 YAML configs parse cleanly and instantiate ~8.5M-9.1M MoE models
+    root = Path(__file__).resolve().parents[1]
+    for fname, expected_id, expected_prof in (
+        ("voxglue_v3_dfnet3.yaml", "mix-voxglue-dfnet3-v3", "dfnet3"),
+        ("voxglue_v3_general.yaml", "mix-voxglue-v3", "general"),
+    ):
+        cfg = VoxGlueConfig.from_yaml(root / "configs" / fname)
+        assert cfg.pack_id == expected_id
+        assert cfg.model.arch == "v3_moe"
+        assert cfg.audio.use_ref_stream is False
+        assert cfg.audio.total_feat_dim == 134
+        assert cfg.training.vocal_profile == expected_prof
+        assert cfg.training.varispeed_semitones == 1.5
+        assert cfg.training.stage2_true_stem_epochs == 6
+
+
+def test_roformer_two_window_prescreen_reuse_and_early_reject() -> None:
+    from voxglue.roformer_separator import ROFORMER_SR, TARGET_SR, RoFormerVocalSeparator
+
+    class _DummyModel(torch.nn.Module):
+        def __init__(self, gain: float) -> None:
+            super().__init__()
+            self.gain = gain
+            self.batch_sizes: list[int] = []
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            self.batch_sizes.append(int(x.shape[0]))
+            return x * self.gain
+
+    class _IdentityResampler(torch.nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    def _make_sep(gain: float) -> tuple[RoFormerVocalSeparator, _DummyModel]:
+        sep = RoFormerVocalSeparator.__new__(RoFormerVocalSeparator)
+        sep.chunk_size = ROFORMER_SR * 8  # 8s chunk so 2 probe windows cover 16s (>=15s gate)
+        sep.hop_size = sep.chunk_size // 2
+        sep.device = torch.device("cpu")
+        sep.window_batch_size = 4
+        sep.amp_dtype = torch.float32
+        sep.ola_win = torch.hann_window(sep.chunk_size, dtype=torch.float32)
+        sep._resampler_44k_to_48k = _IdentityResampler()
+        dummy = _DummyModel(gain=gain)
+        sep.model = dummy
+        return sep, dummy
+
+    # ~36s track => padded length yields >= 10 windows
+    n_samples = ROFORMER_SR * 36
+    t = torch.arange(n_samples, dtype=torch.float32) / float(ROFORMER_SR)
+    mix_44k = (0.15 * torch.sin(2.0 * 3.14159265 * 440.0 * t)).unsqueeze(0).expand(2, -1).contiguous()
+
+    # 1. Instrumental / silent vocal track: early-rejects after exactly 1 call of 2 windows
+    sep_inst, dummy_inst = _make_sep(gain=0.0)
+    voc_e, bgm_e, mix_e, ratio_e = sep_inst.separate_44k_to_48k(mix_44k, fast_vocal_prescreen=True)
+    assert ratio_e == -1.0
+    assert voc_e.shape == (2, 0) and bgm_e.shape == (2, 0) and mix_e.shape == (2, 0)
+    assert dummy_inst.batch_sizes == [2], f"Expected single 2-window probe, got {dummy_inst.batch_sizes}"
+
+    # 2. Active vocal track: reuses probe windows (zero extra windows) & matches baseline bit-closely
+    sep_base, dummy_base = _make_sep(gain=0.5)
+    voc_b, bgm_b, mix_b, ratio_b = sep_base.separate_44k_to_48k(mix_44k, fast_vocal_prescreen=False)
+
+    sep_fast, dummy_fast = _make_sep(gain=0.5)
+    voc_f, bgm_f, mix_f, ratio_f = sep_fast.separate_44k_to_48k(mix_44k, fast_vocal_prescreen=True)
+
+    assert dummy_fast.batch_sizes[0] == 2
+    assert sum(dummy_fast.batch_sizes) == sum(dummy_base.batch_sizes), (
+        f"Expected zero extra windows: fast={dummy_fast.batch_sizes} vs base={dummy_base.batch_sizes}"
+    )
+    assert ratio_f > 0.9 and abs(ratio_f - ratio_b) < 1e-6
+    assert torch.allclose(voc_f, voc_b, atol=1e-5)
+    assert torch.allclose(bgm_f, bgm_b, atol=1e-5)
+    assert torch.allclose(mix_f, mix_b, atol=1e-5)
+
+
+def test_v3_phase2_gpu_varispeed_and_shared_cache() -> None:
+    from voxglue.corpus_v3 import VoxGlueV3ShardDataset, _float_to_i16
+    from voxglue.degradation import _windowed_sinc_resample_1d, apply_covariant_varispeed_batch
+
+    # 1. Exact equivalence vs single-sample _windowed_sinc_resample_1d & stem linearity on int16
+    n_in = 57_600
+    n_out = 48_000
+    v_m = torch.randn(2, n_in) * 0.15
+    v_st = torch.stack([v_m, v_m * 0.9], dim=1)
+    b_st = torch.randn(2, 2, n_in) * 0.15
+    m_st = v_st + b_st
+
+    # Test deterministic full-span resampling equivalence when rate=1.0 -> need==n_out
+    v_i16 = _float_to_i16(v_m)
+    vst_i16 = _float_to_i16(v_st)
+    b_i16 = _float_to_i16(b_st)
+    m_i16 = _float_to_i16(m_st)
+
+    vo, vsto, bo, mo = apply_covariant_varispeed_batch(
+        v_i16, vst_i16, b_i16, m_i16, max_semitones=1.5, target_samples=n_out, deterministic=False
+    )
+    assert vo.shape == (2, n_out) and vsto.shape == (2, 2, n_out) and bo.shape == (2, 2, n_out) and mo.shape == (2, 2, n_out)
+    assert vo.dtype == torch.float32
+    assert torch.allclose(vsto + bo, mo, atol=2e-4), f"Stem linearity drift: {(vsto + bo - mo).abs().max()}"
+
+    # Deterministic slice equivalence
+    vd, vstd, bd, md = apply_covariant_varispeed_batch(
+        v_i16, vst_i16, b_i16, m_i16, max_semitones=0.0, target_samples=n_out, deterministic=True
+    )
+    assert torch.allclose(vd, v_i16[:, :n_out].float() / 32767.0, atol=1e-6)
+    assert torch.allclose(md, m_i16[:, :, :n_out].float() / 32767.0, atol=1e-6)
+
+    # Verify single-item batched sinc matches _windowed_sinc_resample_1d closely on interior samples
+    gen = torch.Generator().manual_seed(777)
+    u = torch.rand((1,), dtype=torch.float32, generator=gen)
+    semi = (2.0 * u - 1.0) * 1.5
+    rate = torch.pow(2.0, semi / 12.0)
+    need_t = (float(n_out) * rate).round().clamp(64.0, float(n_in))
+    max_st = (float(n_in) - need_t).clamp_min(0.0)
+    u_st = torch.rand((1,), dtype=torch.float32, generator=gen)
+    st = int(torch.floor(u_st * (max_st + 1.0)).item())
+    need = int(need_t.item())
+    ref_stack = torch.cat([v_m[:1, st : st + need], v_st[0, :, st : st + need], b_st[0, :, st : st + need], m_st[0, :, st : st + need]], dim=0)
+    ref_res = _windowed_sinc_resample_1d(ref_stack, n_out)
+
+    gen2 = torch.Generator().manual_seed(777)
+    vb, vstb, bb, mb = apply_covariant_varispeed_batch(
+        v_m[:1], v_st[:1], b_st[:1], m_st[:1], max_semitones=1.5, target_samples=n_out, deterministic=False, rng=gen2
+    )
+    assert torch.allclose(vb[0, 16:-16], ref_res[0, 16:-16], atol=1e-5)
+    assert torch.allclose(mb[0, :, 16:-16], ref_res[5:7, 16:-16], atol=1e-5)
+
+    # 2. Shared RAM cache (parent_dataset) + defer_varispeed_to_device=True returning int16
+    windows = [
+        {
+            "track_uid": "musdb18hq/train/s1",
+            "is_true_stem": 1,
+            "mix_i16": m_i16[0],
+            "bgm_i16": b_i16[0],
+            "voc_clean_i16": vst_i16[0],
+            "voc_df3_i16": v_i16[0],
+        },
+        {
+            "track_uid": "jamendo/999999",
+            "is_true_stem": 0,
+            "mix_i16": m_i16[1],
+            "bgm_i16": b_i16[1],
+            "voc_clean_i16": vst_i16[1, :1],
+            "voc_df3_i16": v_i16[1],
+        },
+    ]
+    with tempfile.TemporaryDirectory(prefix="voxglue-shard-v16-") as tmp:
+        sps = []
+        for idx in range(4):
+            sp = Path(tmp) / f"shard_{idx:04d}.pt"
+            torch.save({"windows": windows, "shard_idx": idx}, sp)
+            sps.append(sp)
+        ds1 = VoxGlueV3ShardDataset(
+            sps, vocal_profile="dfnet3", target_samples=n_out, varispeed_semitones=1.5,
+            max_cached_shards=4, defer_varispeed_to_device=True,
+        )
+        ds2 = VoxGlueV3ShardDataset(
+            sps, vocal_profile="dfnet3", target_samples=n_out, varispeed_semitones=1.5,
+            true_stem_only=True, max_cached_shards=4, defer_varispeed_to_device=True, parent_dataset=ds1,
+        )
+        assert ds2._cache is ds1._cache
+        assert len(ds1) == 8 and len(ds2) == 4
+        item0, item1 = ds1[0], ds1[1]
+        assert item0["vocal_mono"].dtype == torch.int16 and item0["vocal_stereo"].shape == (2, n_in)
+        assert item1["vocal_stereo"].shape == (2, n_in)
+
+    # 3. Single-pass validation top-1 selection matches model(features) bit-for-bit
+    cfg = VoxGlueConfig()
+    cfg.model.arch = "v3_moe"
+    cfg.model.d_model = 64
+    cfg.model.n_heads = 4
+    cfg.model.n_blocks = 2
+    cfg.model.conv2d_channels = 8
+    cfg.audio.use_ref_stream = False
+    m = build_voxglue_model(cfg).eval()
+    feat = torch.randn(3, 100, cfg.audio.total_feat_dim)
+    with torch.no_grad():
+        pi, r_all, e_all, c_all, g_all = m.forward_all_experts(feat)
+        top1 = torch.argmax(pi, dim=-1)
+        b_idx = torch.arange(pi.shape[0])
+        r0, e0, c0, g0 = m(feat)
+        assert torch.allclose(r_all[b_idx, top1], r0, atol=1e-6)
+        assert torch.allclose(e_all[b_idx, top1], e0, atol=1e-6)
+        assert torch.allclose(c_all[b_idx, top1], c0, atol=1e-6)
+        assert torch.allclose(g_all[b_idx, top1], g0, atol=1e-6)
+
+
 if __name__ == "__main__":
     test_feature_extractor_shapes_and_ref_mask()
     print("[PASS] test_feature_extractor_shapes_and_ref_mask")
@@ -441,6 +771,12 @@ if __name__ == "__main__":
     print("[PASS] test_covariant_gain_aug_and_dfnet3_v2_config")
     test_v3_moe_8m_params_soft_em_and_onnx_export()
     print("[PASS] test_v3_moe_8m_params_soft_em_and_onnx_export")
+    test_v3_shard_dataset_and_yaml_configs()
+    print("[PASS] test_v3_shard_dataset_and_yaml_configs")
+    test_roformer_two_window_prescreen_reuse_and_early_reject()
+    print("[PASS] test_roformer_two_window_prescreen_reuse_and_early_reject")
+    test_v3_phase2_gpu_varispeed_and_shared_cache()
+    print("[PASS] test_v3_phase2_gpu_varispeed_and_shared_cache")
     test_onnx_export_and_manifest_schema()
     print("[PASS] test_onnx_export_and_manifest_schema")
     print("ALL VOXGLUE SMOKE TESTS PASSED")

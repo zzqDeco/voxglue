@@ -1,0 +1,573 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Two-stage Soft-EM MoE training loop for VoxGlue-Base v3 (~8.5M params) on Path-1 + Path-2 shards."""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import math
+import shutil
+import time
+from pathlib import Path
+from typing import Any
+
+import soundfile as sf
+import torch
+from torch.utils.data import DataLoader
+from tqdm import tqdm
+
+from voxglue.config import VoxGlueConfig
+from voxglue.corpus_v3 import VoxGlueV3ShardDataset
+from voxglue.datasets import available_host_ram_gb
+from voxglue.degradation import (
+    DryVocalDegrader,
+    apply_covariant_gain_aug,
+    apply_covariant_varispeed_batch,
+)
+from voxglue.dsp import DiffVoxConsole
+from voxglue.export import export_pack
+from voxglue.features import VoxGlueFeatureExtractor
+from voxglue.losses import VoxGlueLoss
+from voxglue.model import build_voxglue_model
+
+
+def _atomic_write_text(text: str, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+
+
+def _atomic_torch_save(payload: dict[str, Any], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    torch.save(payload, tmp)
+    tmp.replace(path)
+
+
+def _atomic_copy(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_suffix(dst.suffix + ".tmp")
+    shutil.copy2(src, tmp)
+    tmp.replace(dst)
+
+
+def _save_preview_wavs(
+    save_dir: Path,
+    tag: str,
+    sr: int,
+    vocal_dry: torch.Tensor,
+    bgm_stereo: torch.Tensor,
+    mix_pred: torch.Tensor,
+    mix_target: torch.Tensor,
+) -> None:
+    out_dir = save_dir / "previews"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dry_mix = (bgm_stereo[0] + vocal_dry[0].unsqueeze(0)).clamp(-1.0, 1.0)
+    sf.write(str(out_dir / f"{tag}_dry_raw.wav"), dry_mix.detach().cpu().T.numpy(), sr, subtype="PCM_16")
+    sf.write(str(out_dir / f"{tag}_voxglue.wav"), mix_pred[0].detach().cpu().clamp(-1.0, 1.0).T.numpy(), sr, subtype="PCM_16")
+    sf.write(str(out_dir / f"{tag}_target.wav"), mix_target[0].detach().cpu().clamp(-1.0, 1.0).T.numpy(), sr, subtype="PCM_16")
+
+
+def _stage_shards_locally(corpus_dir: Path, local_cache_dir: Path) -> tuple[list[Path], Path]:
+    """Mirrors Drive shards onto fast Colab NVMe in parallel if not already present locally."""
+    drive_shards = sorted((corpus_dir / "shards").glob("shard_*.pt"))
+    if not drive_shards:
+        raise RuntimeError(f"No shard_*.pt files found under {corpus_dir / 'shards'}")
+    local_shards_dir = local_cache_dir / "shards"
+    local_shards_dir.mkdir(parents=True, exist_ok=True)
+
+    staged: list[Path] = []
+    to_copy: list[tuple[Path, Path]] = []
+    for ds in drive_shards:
+        ls = local_shards_dir / ds.name
+        if not ls.is_file() or ls.stat().st_size != ds.stat().st_size:
+            to_copy.append((ds, ls))
+        staged.append(ls)
+
+    drive_val = corpus_dir / "val_gold_musdb18hq.pt"
+    if not drive_val.is_file():
+        raise RuntimeError(f"Missing lossless gold validation file: {drive_val}")
+    local_val = local_cache_dir / "val_gold_musdb18hq.pt"
+    if not local_val.is_file() or local_val.stat().st_size != drive_val.stat().st_size:
+        to_copy.append((drive_val, local_val))
+
+    if to_copy:
+        n_workers = min(6, len(to_copy))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as pool:
+            list(pool.map(lambda pair: _atomic_copy(pair[0], pair[1]), to_copy))
+    return staged, local_val
+
+
+def _anneal_tau(epoch: int, total_epochs: int, tau_start: float, tau_end: float) -> float:
+    if total_epochs <= 1:
+        return tau_end
+    progress = min(1.0, max(0.0, float(epoch - 1) / float(total_epochs - 1)))
+    return tau_start * ((tau_end / max(tau_start, 1e-4)) ** progress)
+
+
+def run_v3_training(args: argparse.Namespace) -> None:
+    cfg = VoxGlueConfig.from_yaml(args.config)
+    if args.epochs is not None:
+        cfg.training.epochs = args.epochs
+    if args.stage2_epochs is not None:
+        cfg.training.stage2_true_stem_epochs = args.stage2_epochs
+    if args.batch_size is not None:
+        cfg.training.batch_size = args.batch_size
+
+    if args.device == "cuda" and not torch.cuda.is_available():
+        if args.allow_cpu:
+            device = torch.device("cpu")
+        else:
+            raise SystemExit("CUDA GPU is required for v3 training (pass --allow-cpu only for smoke tests).")
+    else:
+        device = torch.device(args.device)
+
+    use_moe_checkpoint = True
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = True
+        torch.set_float32_matmul_precision("high")
+        vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024.0**3)
+        use_moe_checkpoint = vram_gb < 45.0
+        if args.auto_batch:
+            if vram_gb >= 70.0:
+                cfg.training.batch_size = 24
+            elif vram_gb >= 35.0:
+                cfg.training.batch_size = 14
+            elif vram_gb >= 20.0:
+                cfg.training.batch_size = 10
+            else:
+                cfg.training.batch_size = 8  # Safe < 8.5 GiB peak on 14.6 GiB T4 with checkpointed M=4 MoE
+            print(
+                f"[voxglue.train_v3] GPU={torch.cuda.get_device_name(0)} VRAM={vram_gb:.1f} GiB -> "
+                f"batch_size={cfg.training.batch_size}, checkpointed_moe={'on' if use_moe_checkpoint else 'off'}",
+                flush=True,
+            )
+
+    use_amp = bool(args.amp and device.type == "cuda")
+    gpu_varispeed = device.type == "cuda"
+    corpus_dir = Path(args.corpus_dir)
+    save_dir = Path(args.save_dir)
+    save_dir.mkdir(parents=True, exist_ok=True)
+    work_dir = Path(args.local_work_dir) if args.local_work_dir else save_dir
+    work_dir.mkdir(parents=True, exist_ok=True)
+    cfg.to_yaml(save_dir / "config_used.yaml")
+
+    shard_cache_dir = Path(args.local_corpus_dir) if args.local_corpus_dir else (work_dir / "corpus_nvme")
+    t_stage0 = time.perf_counter()
+    train_shards, val_shard = _stage_shards_locally(corpus_dir, shard_cache_dir)
+
+    avail_ram = available_host_ram_gb()
+    # Each 32-song shard is ~1.3 GiB int16; keep comfortable headroom below MemAvailable
+    max_cached = max(4, min(len(train_shards), int(max(8.0, avail_ram - 14.0) // 1.6)))
+    print(
+        f"[voxglue.train_v3] staged {len(train_shards)} shards + gold val ({time.perf_counter() - t_stage0:.1f}s) | "
+        f"MemAvailable={avail_ram:.1f} GiB -> max_cached_shards={max_cached}, gpu_varispeed={gpu_varispeed}",
+        flush=True,
+    )
+
+    t_ds0 = time.perf_counter()
+    stage1_ds = VoxGlueV3ShardDataset(
+        train_shards,
+        vocal_profile=cfg.training.vocal_profile,
+        target_samples=cfg.audio.window_samples,
+        varispeed_semitones=cfg.training.varispeed_semitones,
+        true_stem_only=False,
+        deterministic=False,
+        max_cached_shards=max_cached,
+        defer_varispeed_to_device=gpu_varispeed,
+    )
+    stage2_ds = VoxGlueV3ShardDataset(
+        train_shards,
+        vocal_profile=cfg.training.vocal_profile,
+        target_samples=cfg.audio.window_samples,
+        varispeed_semitones=cfg.training.varispeed_semitones,
+        true_stem_only=True,
+        deterministic=False,
+        max_cached_shards=max_cached,
+        defer_varispeed_to_device=gpu_varispeed,
+        parent_dataset=stage1_ds,
+    )
+    val_ds = VoxGlueV3ShardDataset(
+        [val_shard],
+        vocal_profile=cfg.training.vocal_profile,
+        target_samples=cfg.audio.window_samples,
+        varispeed_semitones=0.0,
+        true_stem_only=True,
+        deterministic=True,
+        max_cached_shards=1,
+        defer_varispeed_to_device=gpu_varispeed,
+    )
+    print(
+        f"[voxglue.train_v3] datasets ready in {time.perf_counter() - t_ds0:.1f}s (shared RAM cache)",
+        flush=True,
+    )
+
+    extractor = VoxGlueFeatureExtractor(cfg.audio).to(device)
+    degrader = DryVocalDegrader(sample_rate_hz=cfg.audio.sample_rate_hz, profile=cfg.training.vocal_profile).to(device)
+    model = build_voxglue_model(cfg).to(device)
+    console = DiffVoxConsole(cfg).to(device)
+    criterion = VoxGlueLoss(cfg.training.loss_weights, sample_rate_hz=cfg.audio.sample_rate_hz).to(device)
+
+    n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(
+        f"[voxglue.train_v3] pack={cfg.pack_id} arch={cfg.model.arch} params={n_params:,} "
+        f"stage1_windows={len(stage1_ds)} stage2_true_windows={len(stage2_ds)} val_windows={len(val_ds)}",
+        flush=True,
+    )
+
+    total_stage1 = cfg.training.epochs
+    total_stage2 = cfg.training.stage2_true_stem_epochs if len(stage2_ds) >= cfg.training.batch_size else 0
+    total_epochs = total_stage1 + total_stage2
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.training.lr, weight_decay=cfg.training.weight_decay)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=max(1, total_stage1), eta_min=cfg.training.lr * 0.15
+    )
+
+    start_epoch = 1
+    best_val_loss = math.inf
+    history: list[dict[str, Any]] = []
+
+    local_latest = work_dir / "latest.pt"
+    drive_latest = save_dir / "latest.pt"
+    if args.resume:
+        for cand in (local_latest, drive_latest):
+            if cand.is_file():
+                ckpt = torch.load(cand, map_location=device, weights_only=False)
+                model.load_state_dict(ckpt["model_state_dict"])
+                optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+                start_epoch = int(ckpt.get("epoch", 0)) + 1
+                best_val_loss = float(ckpt.get("best_val_loss", math.inf))
+                history = list(ckpt.get("history", []))
+                for _ in range(min(total_stage1, max(0, start_epoch - 1))):
+                    scheduler.step()
+                print(f"[voxglue.train_v3] resumed from {cand} at epoch {start_epoch - 1}", flush=True)
+                break
+
+    val_loader = DataLoader(val_ds, batch_size=cfg.training.batch_size, shuffle=False, num_workers=0, pin_memory=device.type == "cuda")
+    amp_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
+    scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16)) if device.type == "cuda" else None
+    exported_best_once = False
+    stage2_lr_reset = False
+
+    draws_per_epoch = min(len(stage1_ds), max(1600, int(args.max_draws_per_epoch)))
+    save_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    pending_save_fut: concurrent.futures.Future[None] | None = None
+
+    try:
+        for epoch in range(start_epoch, total_epochs + 1):
+            t0 = time.perf_counter()
+            in_stage2 = epoch > total_stage1
+            if in_stage2 and not stage2_lr_reset:
+                for pg in optimizer.param_groups:
+                    pg["lr"] = cfg.training.lr * 0.2
+                scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+                    optimizer, T_max=max(1, total_stage2), eta_min=cfg.training.lr * 0.03
+                )
+                stage2_lr_reset = True
+                print(f"[voxglue.train_v3] === Entering Stage 2B (100% pure lossless true_stem polish, lr={cfg.training.lr * 0.2:.2e}) ===", flush=True)
+
+            if in_stage2:
+                train_loader = DataLoader(
+                    stage2_ds,
+                    batch_size=cfg.training.batch_size,
+                    shuffle=True,
+                    drop_last=len(stage2_ds) >= cfg.training.batch_size,
+                    num_workers=0,
+                    pin_memory=device.type == "cuda",
+                )
+                tau = cfg.training.moe_tau_end
+                min_resp = 0.0
+            else:
+                sampler = stage1_ds.build_weighted_sampler(true_stem_ratio=0.35, num_samples=draws_per_epoch)
+                train_loader = DataLoader(
+                    stage1_ds,
+                    batch_size=cfg.training.batch_size,
+                    sampler=sampler,
+                    drop_last=True,
+                    num_workers=0,
+                    pin_memory=device.type == "cuda",
+                )
+                tau = _anneal_tau(epoch, total_stage1, cfg.training.moe_tau_start, cfg.training.moe_tau_end)
+                min_resp = cfg.training.moe_min_resp if epoch <= 4 else 0.0
+
+            model.train()
+            train_totals: dict[str, float] = {}
+            resp_acc = [0.0] * cfg.model.num_experts
+            n_steps = 0
+
+            pbar = tqdm(
+                train_loader,
+                desc=f"Ep {epoch:02d}/{total_epochs:02d} [{'S2' if in_stage2 else 'S1'}]",
+                leave=False,
+                mininterval=5.0,
+            )
+            for batch in pbar:
+                v_mono = batch["vocal_mono"].to(device, non_blocking=True)
+                v_tgt = batch["vocal_stereo"].to(device, non_blocking=True)
+                bgm_st = batch["bgm_stereo"].to(device, non_blocking=True)
+                mix_tgt = batch["mix_stereo"].to(device, non_blocking=True)
+                is_true = batch["is_true_stem"].to(device, non_blocking=True)
+
+                if gpu_varispeed:
+                    v_mono, v_tgt, bgm_st, mix_tgt = apply_covariant_varispeed_batch(
+                        v_mono,
+                        v_tgt,
+                        bgm_st,
+                        mix_tgt,
+                        max_semitones=cfg.training.varispeed_semitones,
+                        target_samples=cfg.audio.window_samples,
+                        deterministic=False,
+                    )
+
+                if cfg.training.bgm_gain_aug_db > 0.0:
+                    bgm_st, v_tgt, mix_tgt = apply_covariant_gain_aug(
+                        bgm_st, v_tgt, mix_tgt, cfg.training.bgm_gain_aug_db
+                    )
+                vocal_dry = degrader(v_mono)
+                features = extractor.extract(vocal_dry, bgm_st)
+
+                optimizer.zero_grad(set_to_none=True)
+                if use_amp and scaler is not None:
+                    with torch.amp.autocast("cuda", dtype=amp_dtype):
+                        pi, r_all, e_all, c_all, g_all = model.forward_all_experts(features)
+                    pi = pi.float()
+                    r_all = r_all.float()
+                    e_all = e_all.float()
+                    c_all = c_all.float()
+                    g_all = g_all.float()
+                    loss, metrics = criterion.forward_moe(
+                        console,
+                        vocal_dry,
+                        bgm_st,
+                        mix_tgt,
+                        v_tgt,
+                        pi,
+                        r_all,
+                        e_all,
+                        c_all,
+                        g_all,
+                        is_true_stem=is_true,
+                        tau=tau,
+                        balance_weight=cfg.training.moe_balance_weight,
+                        min_resp=min_resp,
+                        use_checkpoint=use_moe_checkpoint,
+                    )
+                    scaler.scale(loss).backward()
+                    scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.training.grad_clip_norm)
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    pi, r_all, e_all, c_all, g_all = model.forward_all_experts(features)
+                    loss, metrics = criterion.forward_moe(
+                        console,
+                        vocal_dry,
+                        bgm_st,
+                        mix_tgt,
+                        v_tgt,
+                        pi,
+                        r_all,
+                        e_all,
+                        c_all,
+                        g_all,
+                        is_true_stem=is_true,
+                        tau=tau,
+                        balance_weight=cfg.training.moe_balance_weight,
+                        min_resp=min_resp,
+                        use_checkpoint=use_moe_checkpoint,
+                    )
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.training.grad_clip_norm)
+                    optimizer.step()
+
+                n_steps += 1
+                for k, v in metrics.items():
+                    if isinstance(v, (int, float)):
+                        train_totals[k] = train_totals.get(k, 0.0) + float(v)
+                for mi, u in enumerate(metrics["expert_resp"]):
+                    resp_acc[mi] += u
+                pbar.set_postfix(loss=f"{metrics['loss']:.4f}", loud=f"{metrics['loudness']:.3f}")
+
+            scheduler.step()
+            train_avg: dict[str, Any] = {k: v / max(1, n_steps) for k, v in train_totals.items()}
+            train_avg["expert_resp"] = [round(x / max(1, n_steps), 3) for x in resp_acc]
+
+            # Deterministic lossless gold validation using single-pass exact Top-1 selection
+            model.eval()
+            val_totals: dict[str, float] = {}
+            val_pi_acc = [0.0] * cfg.model.num_experts
+            val_steps = 0
+            preview_payload: tuple[str, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+            rng_devices = [device] if device.type == "cuda" else []
+            with torch.random.fork_rng(devices=rng_devices), torch.no_grad():
+                torch.manual_seed(20261224)
+                if device.type == "cuda":
+                    torch.cuda.manual_seed_all(20261224)
+                for batch in val_loader:
+                    v_mono = batch["vocal_mono"].to(device, non_blocking=True)
+                    v_tgt = batch["vocal_stereo"].to(device, non_blocking=True)
+                    bgm_st = batch["bgm_stereo"].to(device, non_blocking=True)
+                    mix_tgt = batch["mix_stereo"].to(device, non_blocking=True)
+
+                    if gpu_varispeed:
+                        v_mono, v_tgt, bgm_st, mix_tgt = apply_covariant_varispeed_batch(
+                            v_mono,
+                            v_tgt,
+                            bgm_st,
+                            mix_tgt,
+                            max_semitones=0.0,
+                            target_samples=cfg.audio.window_samples,
+                            deterministic=True,
+                        )
+
+                    vocal_dry = degrader(v_mono)
+                    features = extractor.extract(vocal_dry, bgm_st)
+                    pi, r_all, e_all, c_all, g_all = model.forward_all_experts(features)
+                    top1 = torch.argmax(pi, dim=-1)
+                    b_idx = torch.arange(pi.shape[0], device=pi.device)
+                    r_db = r_all[b_idx, top1]
+                    e_db = e_all[b_idx, top1]
+                    c_db = c_all[b_idx, top1]
+                    g_p = g_all[b_idx, top1]
+                    mix_pred, voc_wet, _ = console(
+                        vocal_dry.float(), bgm_st.float(), r_db.float(), e_db.float(), c_db.float(), g_p.float()
+                    )
+                    _, v_metrics = criterion(
+                        mix_pred, mix_tgt.float(), voc_wet, v_tgt.float(), r_db.float(), c_db.float(), e_db.float()
+                    )
+                    val_steps += 1
+                    for k, v in v_metrics.items():
+                        val_totals[k] = val_totals.get(k, 0.0) + float(v)
+                    mean_pi = pi.mean(dim=0)
+                    for mi in range(cfg.model.num_experts):
+                        val_pi_acc[mi] += float(mean_pi[mi].item())
+
+                    if preview_payload is None and (epoch == 1 or epoch % 5 == 0 or epoch == total_epochs):
+                        preview_payload = (
+                            f"epoch_{epoch:03d}",
+                            vocal_dry[:1].detach().cpu(),
+                            bgm_st[:1].detach().cpu(),
+                            mix_pred[:1].detach().cpu(),
+                            mix_tgt[:1].detach().cpu(),
+                        )
+
+            val_avg: dict[str, Any] = {k: v / max(1, val_steps) for k, v in val_totals.items()}
+            val_avg["expert_pi"] = [round(x / max(1, val_steps), 3) for x in val_pi_acc]
+
+            elapsed = time.perf_counter() - t0
+            rec = {
+                "epoch": epoch,
+                "stage": "stage2_true_polish" if in_stage2 else "stage1_joint_moe",
+                "tau": round(tau, 4),
+                "lr": float(scheduler.get_last_lr()[0]),
+                "elapsed_sec": round(elapsed, 2),
+                "train": train_avg,
+                "val": val_avg,
+            }
+            history.append(rec)
+
+            val_loss = float(val_avg.get("loss", math.inf))
+            is_best = val_loss < best_val_loss
+            if is_best:
+                best_val_loss = val_loss
+
+            if pending_save_fut is not None:
+                pending_save_fut.result()
+                pending_save_fut = None
+
+            cpu_model_state = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+            ckpt_payload = {
+                "epoch": epoch,
+                "best_val_loss": best_val_loss,
+                "model_state_dict": cpu_model_state,
+                "optimizer_state_dict": optimizer.state_dict(),
+                "config": cfg.to_dict(),
+                "history": list(history),
+            }
+            _atomic_torch_save(ckpt_payload, local_latest)
+            local_best = work_dir / "best.pt"
+            if is_best:
+                _atomic_torch_save(ckpt_payload, local_best)
+
+            sync_latest = local_latest != drive_latest and (epoch % 3 == 0 or epoch == total_epochs)
+            sync_best = is_best and (local_best != save_dir / "best.pt")
+            do_periodic_export = bool(
+                is_best and args.export_on_finish and (epoch % 5 == 0 or not exported_best_once)
+            )
+            if do_periodic_export:
+                exported_best_once = True
+            hist_text = json.dumps(history, indent=2) + "\n"
+
+            def _async_drive_sync(
+                hist_str: str = hist_text,
+                prev: tuple[str, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = preview_payload,
+                do_latest: bool = sync_latest,
+                do_best: bool = sync_best,
+                do_export: bool = do_periodic_export,
+                state_cpu: dict[str, torch.Tensor] | None = cpu_model_state if do_periodic_export else None,
+            ) -> None:
+                _atomic_write_text(hist_str, save_dir / "history.json")
+                if prev is not None:
+                    tag, vd, bg, mp, mt = prev
+                    _save_preview_wavs(save_dir, tag, cfg.audio.sample_rate_hz, vd, bg, mp, mt)
+                if do_latest:
+                    _atomic_copy(local_latest, drive_latest)
+                if do_best:
+                    _atomic_copy(local_best, save_dir / "best.pt")
+                if do_export and state_cpu is not None:
+                    try:
+                        exp_m = build_voxglue_model(cfg)
+                        exp_m.load_state_dict(state_cpu)
+                        export_pack(exp_m, cfg, out_dir=save_dir, fmt="onnx")
+                    except Exception as exc:
+                        print(f"[voxglue.train_v3] WARNING: periodic ONNX export failed: {exc}", flush=True)
+
+            pending_save_fut = save_pool.submit(_async_drive_sync)
+
+            print(
+                f"[ep {epoch:02d}/{total_epochs:02d} {'S2' if in_stage2 else 'S1'}] {elapsed:.1f}s | "
+                f"tau={tau:.2f} | train={train_avg.get('loss', 0):.4f} | "
+                f"val={val_loss:.4f} (loud={val_avg.get('loudness', 0):.4f}, mix={val_avg.get('mix_stft', 0):.4f}) "
+                f"| exp_resp={train_avg['expert_resp']} {'(*best*)' if is_best else ''}",
+                flush=True,
+            )
+    finally:
+        if pending_save_fut is not None:
+            pending_save_fut.result()
+        save_pool.shutdown(wait=True)
+
+    if args.export_on_finish and (save_dir / "best.pt").is_file():
+        best_ckpt = torch.load(save_dir / "best.pt", map_location="cpu", weights_only=False)
+        exp_m = build_voxglue_model(cfg)
+        exp_m.load_state_dict(best_ckpt["model_state_dict"])
+        export_pack(exp_m, cfg, out_dir=save_dir, fmt="onnx")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Train VoxGlue-Base v3 (~8.5M Soft-EM MoE)")
+    parser.add_argument("--config", type=str, default="configs/voxglue_v3_dfnet3.yaml")
+    parser.add_argument("--corpus-dir", type=str, required=True)
+    parser.add_argument("--local-corpus-dir", type=str, default=None)
+    parser.add_argument("--save-dir", type=str, required=True)
+    parser.add_argument("--local-work-dir", type=str, default=None)
+    parser.add_argument("--device", type=str, default="cuda")
+    parser.add_argument("--allow-cpu", action="store_true")
+    parser.add_argument("--amp", action="store_true")
+    parser.add_argument("--auto-batch", action="store_true")
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--export-on-finish", action="store_true")
+    parser.add_argument("--epochs", type=int, default=None)
+    parser.add_argument("--stage2-epochs", type=int, default=None)
+    parser.add_argument("--batch-size", type=int, default=None)
+    parser.add_argument("--max-draws-per-epoch", type=int, default=2400)
+    args = parser.parse_args()
+    run_v3_training(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: Apache-2.0
+# VoxGlue-Base v3 (~9.0M / ~8.5M-class): 134-dim Dual-Stream 2D-TF Trunk + M=4 Deep Temporal Soft-EM MoE
+# Profile: DeepFilterNet3-aligned (`vocals_dfnet3`) trained on Path-1 lossless + Path-2 RoFormer open corpus
+
+pack_id: mix-voxglue-dfnet3-v3
+version: 0.3.0
+
+audio:
+  sample_rate_hz: 48000
+  n_fft: 2048
+  hop_length: 960           # 20 ms -> 50 Hz frame rate
+  window_frames: 500        # 10.0 s static chunk (480,000 samples)
+  overlap_frames: 100       # 2.0 s crossfade overlap
+  num_erb_bands: 64
+  bgm_mid_erb_bands: 48
+  bgm_side_erb_bands: 16
+  vocal_eq_pool_factor: 20  # 500 / 20 = 25 slow EQ frames (0.4 s)
+  use_ref_stream: false     # Pure 134-dim blind dual-stream (zero voiceprint leakage)
+
+bands:
+  vocal_eq_centers_hz:
+    - 80.0
+    - 140.0
+    - 250.0
+    - 420.0
+    - 700.0
+    - 1150.0
+    - 1850.0
+    - 2900.0
+    - 4500.0
+    - 7000.0
+    - 10500.0
+    - 14000.0
+  bgm_mid_cut_centers_hz:
+    - 280.0
+    - 460.0
+    - 750.0
+    - 1200.0
+    - 1950.0
+    - 3000.0
+    - 4400.0
+    - 6000.0
+
+model:
+  arch: v3_moe
+  d_model: 256
+  n_heads: 8
+  n_blocks: 5
+  ffn_mult: 4
+  num_experts: 4
+  conv2d_channels: 32
+  dropout: 0.12
+  rider_max_db: 6.0
+  vocal_eq_max_db: 8.0
+  bgm_mid_cut_max_db: 4.5
+
+training:
+  vocal_profile: dfnet3
+  bgm_gain_aug_db: 2.5
+  varispeed_semitones: 1.5
+  batch_size: 8
+  lr: 2.5e-4
+  weight_decay: 2.0e-4
+  epochs: 25
+  stage2_true_stem_epochs: 6
+  moe_tau_start: 0.45
+  moe_tau_end: 0.10
+  moe_balance_weight: 0.03
+  moe_min_resp: 0.03
+  grad_clip_norm: 2.0
+  loss_weights:
+    mix_stft: 1.0
+    mid_side_stft: 0.6
+    vocal_stft: 0.35
+    loudness: 0.50
+    smoothness: 0.15
