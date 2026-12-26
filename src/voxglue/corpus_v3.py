@@ -1831,9 +1831,9 @@ class VoxGlueV3ShardDataset(Dataset[dict[str, torch.Tensor]]):
         n_pseudo = n_pst + n_pmo
 
         if n_fx > 0 and n_true > 0 and n_pseudo > 0:
-            # 3-tier corpus_v4 Stage-1 balancing (28% true_stem, 22% studio_fx, 50% pseudo w/ 2x stereo bias)
-            r_true = min(true_stem_ratio, 0.28)
-            r_fx = studio_fx_ratio
+            # 3-tier corpus_v4 Stage-1 balancing (configurable true_stem/studio_fx ratios, 2x stereo pseudo bias)
+            r_true = min(max(0.05, float(true_stem_ratio)), 0.80)
+            r_fx = min(max(0.0, float(studio_fx_ratio)), 0.85 - r_true)
             r_pseudo = max(0.10, 1.0 - r_true - r_fx)
             w_true = r_true / float(n_true)
             w_fx = r_fx / float(n_fx)

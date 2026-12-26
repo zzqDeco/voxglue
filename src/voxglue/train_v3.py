@@ -14,7 +14,7 @@ from typing import Any
 
 import soundfile as sf
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import ConcatDataset, DataLoader
 from tqdm import tqdm
 
 from voxglue.benchmark import apply_vocal_pre_anchor, evaluate_validation_anchors, save_preview_wav_bundle
@@ -122,6 +122,14 @@ def run_v3_training(args: argparse.Namespace) -> None:
         cfg.training.stage2_true_stem_epochs = args.stage2_epochs
     if args.batch_size is not None:
         cfg.training.batch_size = args.batch_size
+    if args.lr is not None:
+        cfg.training.lr = float(args.lr)
+    if args.moe_tau_start is not None:
+        cfg.training.moe_tau_start = float(args.moe_tau_start)
+    if args.moe_tau_end is not None:
+        cfg.training.moe_tau_end = float(args.moe_tau_end)
+    if args.stage2_repeats is not None:
+        cfg.training.stage2_repeats_per_epoch = int(args.stage2_repeats)
 
     if args.device == "cuda" and not torch.cuda.is_available():
         if args.allow_cpu:
@@ -229,6 +237,12 @@ def run_v3_training(args: argparse.Namespace) -> None:
         offset_span_db=cfg.training.vocal_offset_span_db,
         phrase_step_db=cfg.training.phrase_step_aug_db,
     ).to(device)
+    stage2_degrader = DryVocalDegrader(
+        sample_rate_hz=cfg.audio.sample_rate_hz,
+        profile=cfg.training.vocal_profile,
+        offset_span_db=cfg.training.vocal_offset_span_db,
+        phrase_step_db=0.35 * cfg.training.phrase_step_aug_db,
+    ).to(device)
     val_degrader = DryVocalDegrader(
         sample_rate_hz=cfg.audio.sample_rate_hz,
         profile=cfg.training.vocal_profile,
@@ -285,6 +299,19 @@ def run_v3_training(args: argparse.Namespace) -> None:
                 break
         if not local_best.is_file() and (save_dir / "best.pt").is_file():
             _atomic_copy(save_dir / "best.pt", local_best)
+
+    warm_initialized = False
+    if start_epoch == 1 and args.init_weights:
+        iw_path = Path(args.init_weights)
+        if not iw_path.is_file():
+            raise SystemExit(f"--init-weights file not found: {iw_path}")
+        iw_ckpt = torch.load(iw_path, map_location=device, weights_only=False)
+        getattr(model, "_orig_mod", model).load_state_dict(iw_ckpt["model_state_dict"], strict=True)
+        warm_initialized = True
+        print(
+            f"[voxglue.train_v3] initialized weights from {iw_path} (fresh optimizer & cosine LR={cfg.training.lr:.2e})",
+            flush=True,
+        )
 
     val_loader = DataLoader(val_ds, batch_size=cfg.training.batch_size, shuffle=False, num_workers=0, pin_memory=device.type == "cuda")
     if val_anchors is None:
@@ -348,18 +375,24 @@ def run_v3_training(args: argparse.Namespace) -> None:
                 )
 
             if in_stage2:
+                s2_repeats = max(1, int(cfg.training.stage2_repeats_per_epoch))
+                s2_data = ConcatDataset([stage2_ds] * s2_repeats) if s2_repeats > 1 else stage2_ds
                 train_loader = DataLoader(
-                    stage2_ds,
+                    s2_data,
                     batch_size=cfg.training.batch_size,
                     shuffle=True,
-                    drop_last=len(stage2_ds) >= cfg.training.batch_size,
+                    drop_last=len(s2_data) >= cfg.training.batch_size,
                     num_workers=0,
                     pin_memory=device.type == "cuda",
                 )
                 tau = cfg.training.moe_tau_end
                 min_resp = 0.0
             else:
-                sampler = stage1_ds.build_weighted_sampler(true_stem_ratio=0.35, num_samples=draws_per_epoch)
+                sampler = stage1_ds.build_weighted_sampler(
+                    true_stem_ratio=cfg.training.true_stem_ratio,
+                    studio_fx_ratio=cfg.training.studio_fx_ratio,
+                    num_samples=draws_per_epoch,
+                )
                 train_loader = DataLoader(
                     stage1_ds,
                     batch_size=cfg.training.batch_size,
@@ -369,7 +402,7 @@ def run_v3_training(args: argparse.Namespace) -> None:
                     pin_memory=device.type == "cuda",
                 )
                 tau = _anneal_tau(epoch, total_stage1, cfg.training.moe_tau_start, cfg.training.moe_tau_end)
-                min_resp = cfg.training.moe_min_resp if epoch <= 4 else 0.0
+                min_resp = cfg.training.moe_min_resp if (epoch <= 4 and not warm_initialized) else 0.0
 
             model.train()
             train_totals: dict[str, float] = {}
@@ -419,14 +452,24 @@ def run_v3_training(args: argparse.Namespace) -> None:
                         cfg.training.bgm_gain_aug_db,
                         min_db=cfg.training.bgm_gain_min_db,
                     )
-                vocal_dry = train_degrader(v_mono)
+                vocal_dry = stage2_degrader(v_mono) if in_stage2 else train_degrader(v_mono)
                 if cfg.training.bgm_mid_mask_aug_db > 0.0:
+                    eff_mask_db = (
+                        0.5 * cfg.training.bgm_mid_mask_aug_db
+                        if in_stage2
+                        else cfg.training.bgm_mid_mask_aug_db
+                    )
+                    eff_mask_prob = (
+                        min(0.25, cfg.training.bgm_mid_mask_prob)
+                        if in_stage2
+                        else cfg.training.bgm_mid_mask_prob
+                    )
                     bgm_in, bgm_cut_tgt = apply_bgm_mid_masking_aug(
                         bgm_st,
                         vocal_dry,
                         console,
-                        cfg.training.bgm_mid_mask_aug_db,
-                        prob=cfg.training.bgm_mid_mask_prob,
+                        eff_mask_db,
+                        prob=eff_mask_prob,
                         return_target=True,
                     )
                 else:
@@ -516,7 +559,7 @@ def run_v3_training(args: argparse.Namespace) -> None:
             model.eval()
             val_totals: dict[str, float] = {}
             val_pi_acc = [0.0] * cfg.model.num_experts
-            val_steps = 0
+            val_items = 0
             preview_payload: tuple[str, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
             rng_devices = [device] if device.type == "cuda" else []
             with torch.random.fork_rng(devices=rng_devices), torch.no_grad():
@@ -573,12 +616,13 @@ def run_v3_training(args: argparse.Namespace) -> None:
                     _, v_metrics = criterion(
                         mix_pred, mix_tgt.float(), voc_wet, v_tgt.float(), r_db.float(), c_db.float(), e_db.float()
                     )
-                    val_steps += 1
+                    bsz = int(vocal_dry.shape[0])
+                    val_items += bsz
                     for k, v in v_metrics.items():
-                        val_totals[k] = val_totals.get(k, 0.0) + float(v)
+                        val_totals[k] = val_totals.get(k, 0.0) + float(v) * bsz
                     mean_pi = pi.mean(dim=0)
                     for mi in range(cfg.model.num_experts):
-                        val_pi_acc[mi] += float(mean_pi[mi].item())
+                        val_pi_acc[mi] += float(mean_pi[mi].item()) * bsz
 
                     if preview_payload is None and (epoch == 1 or epoch % 5 == 0 or epoch == total_epochs):
                         preview_payload = (
@@ -589,8 +633,8 @@ def run_v3_training(args: argparse.Namespace) -> None:
                             mix_tgt[:1].detach().cpu(),
                         )
 
-            val_avg: dict[str, Any] = {k: v / max(1, val_steps) for k, v in val_totals.items()}
-            val_avg["expert_pi"] = [round(x / max(1, val_steps), 3) for x in val_pi_acc]
+            val_avg: dict[str, Any] = {k: v / max(1, val_items) for k, v in val_totals.items()}
+            val_avg["expert_pi"] = [round(x / max(1, val_items), 3) for x in val_pi_acc]
 
             val_loss = float(val_avg.get("loss", math.inf))
             raw_loss = float(val_anchors["raw_dry_sum"]["loss"])
@@ -718,6 +762,11 @@ def main() -> None:
     parser.add_argument("--epochs", type=int, default=None)
     parser.add_argument("--stage2-epochs", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=None)
+    parser.add_argument("--lr", type=float, default=None)
+    parser.add_argument("--init-weights", type=str, default=None)
+    parser.add_argument("--moe-tau-start", type=float, default=None)
+    parser.add_argument("--moe-tau-end", type=float, default=None)
+    parser.add_argument("--stage2-repeats", type=int, default=None)
     parser.add_argument("--max-draws-per-epoch", type=int, default=2400)
     parser.add_argument("--compile", action="store_true")
     args = parser.parse_args()

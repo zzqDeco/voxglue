@@ -364,6 +364,35 @@ def vocal_contour_loss(
     ).mean()
 
 
+@torch.no_grad()
+def precompute_active_vocal_db_targets(
+    target_stereo: torch.Tensor, sample_rate_hz: int = 48_000
+) -> dict[str, Any]:
+    """Precomputes 200 ms active-voiced integrated vocal power target (dB) ignoring pauses/tails (`v4.2`)."""
+    t_pow = target_stereo.float().square().mean(dim=1, keepdim=True)
+    win_len = max(1, int(round(0.200 * float(sample_rate_hz))))
+    hop_len = max(1, win_len // 2)
+    t_env = F.avg_pool1d(t_pow, kernel_size=win_len, stride=hop_len).clamp_min(EPS)
+    t_max = t_env.amax(dim=-1, keepdim=True)
+    w_act = (t_env > torch.maximum(torch.full_like(t_max, 1e-5), 0.04 * t_max)).float()
+    w_norm = w_act / w_act.sum(dim=-1, keepdim=True).clamp_min(1.0)
+    t_active_db = 10.0 * torch.log10((t_env * w_norm).sum(dim=-1).squeeze(1).clamp_min(EPS))
+    return {"win_len": win_len, "hop_len": hop_len, "w_norm": w_norm, "t_active_db": t_active_db}
+
+
+def active_vocal_db_loss_per_item(
+    pred_stereo: torch.Tensor, cached: dict[str, Any]
+) -> torch.Tensor:
+    """Per-item `(B,)` active-voiced 200 ms vocal dB placement Smooth-L1 loss (`v4.2` P0)."""
+    p_pow = pred_stereo.float().square().mean(dim=1, keepdim=True)
+    p_env = F.avg_pool1d(
+        p_pow, kernel_size=int(cached["win_len"]), stride=int(cached["hop_len"])
+    ).clamp_min(EPS)
+    w_norm = cached["w_norm"]
+    p_active_db = 10.0 * torch.log10((p_env * w_norm).sum(dim=-1).squeeze(1).clamp_min(EPS))
+    return 0.25 * F.smooth_l1_loss(p_active_db, cached["t_active_db"], beta=1.0, reduction="none")
+
+
 class StereoSpaceEnvelopeLoss(nn.Module):
     """Phase-invariant 16-band x ~85 ms coarse Mid/Side decay envelope loss (Issue #2).
 
@@ -585,6 +614,11 @@ class VoxGlueLoss(nn.Module):
             if (self.w.vocal_contour_aux > 0.0 and has_any_true)
             else None
         )
+        cached_voc_active_db = (
+            precompute_active_vocal_db_targets(vocal_target_stereo, self.sample_rate_hz)
+            if (self.w.vocal_lufs_balance_aux > 0.0 and has_any_true)
+            else None
+        )
         cached_space_targets = (
             self.space_env.precompute_targets(vocal_target_stereo)
             if (self.space_env is not None and has_any_true)
@@ -641,11 +675,35 @@ class VoxGlueLoss(nn.Module):
             if cached_voc_contour is not None:
                 voc_cnt_l = vocal_contour_loss_per_item(voc_wet, cached_voc_contour) * t_mask
                 tot_l = tot_l + self.w.vocal_contour_aux * voc_cnt_l
+            if cached_voc_active_db is not None:
+                voc_bal_l = active_vocal_db_loss_per_item(voc_wet, cached_voc_active_db) * t_mask
+                tot_l = tot_l + self.w.vocal_lufs_balance_aux * voc_bal_l
+            if self.w.comp_squash_reg > 0.0:
+                comp_th_db = -28.0 + 18.0 * g_eff[:, 2].clamp(0.0, 1.0)
+                tot_l = tot_l + self.w.comp_squash_reg * F.relu(-22.5 - comp_th_db).square()
+            if self.w.reverb_tail_reg > 0.0:
+                rev_send = 0.50 * g_eff[:, 7].clamp(0.0, 1.0)
+                rt60_s = 0.4 + 2.0 * g_eff[:, 8].clamp(0.0, 1.0)
+                rev_reg = (
+                    F.relu(rt60_s - 1.55).square()
+                    + 4.0 * F.relu(rev_send * rt60_s - 0.24).square()
+                ) * (t_mask > 0.0).to(dtype=g_eff.dtype)
+                tot_l = tot_l + self.w.reverb_tail_reg * rev_reg
             if cached_space_targets is not None and self.space_env is not None:
                 space_l = self.space_env.forward_per_item(voc_wet, cached_space_targets) * t_mask
                 tot_l = tot_l + self.w.stereo_space_env * space_l
             if cut_tgt_f is not None:
-                cut_aux_l = (c_db - cut_tgt_f).abs().mean(dim=(1, 2))
+                if self.w.bgm_cut_huber:
+                    w_cut = torch.where(
+                        cut_tgt_f > 0.05,
+                        torch.full_like(cut_tgt_f, float(self.w.bgm_cut_pos_weight)),
+                        torch.ones_like(cut_tgt_f),
+                    )
+                    cut_aux_l = (
+                        F.smooth_l1_loss(c_db, cut_tgt_f, beta=0.25, reduction="none") * w_cut
+                    ).mean(dim=(1, 2))
+                else:
+                    cut_aux_l = (c_db - cut_tgt_f).abs().mean(dim=(1, 2))
                 tot_l = tot_l + self.w.bgm_cut_aux * cut_aux_l
             return tot_l, mix_l, ms_l, voc_l, loud_l, smooth_l
 

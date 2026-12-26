@@ -121,6 +121,11 @@ class ModelConfig:
     infer_moe_tau: float = 0.0  # 0.0 = legacy hard Top-1; >0 (e.g. 0.12) = soft convex routing
     console_version: int = 1  # 1 = legacy v1..v3 console; 4 = v4 console (zero glue offset + de-esser + Abbey Road reverb + 75% OLA)
     expert_dynamics_skip: bool = False  # v4.1: LayerNorm-free dynamics skip + STE zero-deadzone BGM carver
+    global_masking_skip: bool = False  # v4.2 P0: LayerNorm-free arrangement/masking context into global_head & router
+    voiced_gated_rider: bool = False  # v4.2 P2b: smooth voicing-gated voiced-zero-mean rider_db
+    rider_gate_rel_offset: float = 0.68  # v4.2b: relative dB/25 threshold offset for rider activity gate
+    rider_gate_voicing_weight: float = 0.80  # v4.2b: voicing confidence blend in rider gate
+    softplus_bgm_carver: bool = False  # v4.2 P2a: smooth unit-beta softplus(3*x)/3 BGM Mid carver
 
 
 @dataclass
@@ -132,8 +137,13 @@ class LossWeights:
     smoothness: float = 0.05
     vocal_loudness: float = 0.0
     vocal_contour_aux: float = 0.0  # v4.1: voiced zero-mean dynamic vocal contour aux loss
+    vocal_lufs_balance_aux: float = 0.0  # v4.2 P0: active-voiced 200ms vocal dB placement Smooth-L1 aux
+    comp_squash_reg: float = 0.0  # v4.2 P0: gentle hinge preventing comp_thresh_db < -22.5 dB
     stereo_space_env: float = 0.0
     bgm_cut_aux: float = 0.0
+    bgm_cut_huber: bool = False  # v4.2 P2a: asymmetric weighted Smooth-L1 for bgm_mid_cut_db
+    bgm_cut_pos_weight: float = 3.0  # v4.2 P2a: active-masking frame weight
+    reverb_tail_reg: float = 0.0  # v4.2 P4: gentle physical prior on excessive hall rt60/send
     perceptual_floor_db: float | None = None
     curvature_smoothness: bool = False
 
@@ -155,6 +165,9 @@ class TrainingConfig:
     weight_decay: float = 1.0e-4
     epochs: int = 60
     stage2_true_stem_epochs: int = 0
+    stage2_repeats_per_epoch: int = 1  # v4.2 P4: repeats of pure commercial true_stem windows per Stage-2 epoch
+    true_stem_ratio: float = 0.28  # v4.2 P4: Stage-1 commercial true_stem sampling ratio
+    studio_fx_ratio: float = 0.22  # v4.2 P4: Stage-1 synthetic studio_fx sampling ratio
     moe_tau_start: float = 0.45
     moe_tau_end: float = 0.10
     moe_balance_weight: float = 0.03
@@ -219,6 +232,9 @@ class VoxGlueConfig:
             "preAnchorVocalLufs": self.audio.pre_anchor_vocal_lufs,
             "preAnchorTargetDb": self.audio.pre_anchor_target_db,
             "expertDynamicsSkip": self.model.expert_dynamics_skip,
+            "globalMaskingSkip": self.model.global_masking_skip,
+            "voicedGatedRider": self.model.voiced_gated_rider,
+            "softplusBgmCarver": self.model.softplus_bgm_carver,
             "useRefStream": self.audio.use_ref_stream,
             "numExperts": self.model.num_experts,
             "vocalProfile": self.training.vocal_profile,

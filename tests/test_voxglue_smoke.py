@@ -1710,6 +1710,158 @@ def test_stratified_shard_block_sampler_zero_thrash() -> None:
         assert max_lsb <= 2, f"pseudo_stereo mix_i16 reconstruction drift: {max_lsb} LSB"
 
 
+def test_v4_2_masking_skip_voiced_rider_softplus_cut_and_stage2() -> None:
+    import torch.nn.functional as F
+
+    root = Path(__file__).resolve().parents[1]
+    cfg_gen = VoxGlueConfig.from_yaml(root / "configs" / "voxglue_v4_2_general.yaml")
+    cfg_df3 = VoxGlueConfig.from_yaml(root / "configs" / "voxglue_v4_2_dfnet3.yaml")
+
+    assert cfg_gen.version == "0.4.2" and cfg_df3.version == "0.4.2"
+    assert cfg_gen.model.global_masking_skip is True and cfg_df3.model.global_masking_skip is True
+    assert cfg_gen.model.voiced_gated_rider is True and cfg_df3.model.voiced_gated_rider is True
+    assert cfg_gen.model.softplus_bgm_carver is True and cfg_df3.model.softplus_bgm_carver is True
+    assert cfg_gen.training.stage2_repeats_per_epoch == 2 and cfg_df3.training.stage2_repeats_per_epoch == 2
+    assert cfg_gen.training.true_stem_ratio == 0.30 and cfg_gen.training.studio_fx_ratio == 0.20
+    assert cfg_df3.training.true_stem_ratio == 0.35 and cfg_df3.training.studio_fx_ratio == 0.13
+
+    model_full = build_voxglue_model(cfg_gen)
+    n_params = sum(p.numel() for p in model_full.parameters())
+    assert 8_800_000 <= n_params <= 9_400_000, f"Unexpected v4.2 param count: {n_params:,}"
+    assert model_full.router[0].in_features == cfg_gen.model.d_model * 6 + 16
+    assert model_full.experts[0].global_head[0].in_features == cfg_gen.model.d_model * 2 + 64
+
+    # Compact 1.0s audio + model (dropout=0 for train/eval equality check)
+    cfg_s = VoxGlueConfig.from_dict(cfg_gen.to_dict())
+    cfg_s.audio.window_frames = 50
+    cfg_s.audio.vocal_eq_pool_factor = 10
+    cfg_s.model.dropout = 0.0
+    sr = cfg_s.audio.sample_rate_hz
+    n_s = cfg_s.audio.window_samples
+    ext = VoxGlueFeatureExtractor(cfg_s.audio)
+    m_s = build_voxglue_model(cfg_s)
+    console = DiffVoxConsole(cfg_s, reverb_ir_sec=0.35)
+    crit = VoxGlueLoss(cfg_s.training.loss_weights, sample_rate_hz=sr)
+
+    torch.manual_seed(20261227)
+    t = torch.arange(n_s, dtype=torch.float32) / float(sr)
+    v_base = 0.12 * torch.sin(2.0 * 3.14159265 * 220.0 * t).unsqueeze(0).expand(2, -1).clone()
+    v_base[:, n_s // 2 :] = 0.0  # Second half strictly silent (-80 dBFS)
+    b_base = torch.randn(2, 2, n_s) * 0.06
+    t_voc = v_base.unsqueeze(1).expand(-1, 2, -1) * 1.15
+    feats = ext.extract(v_base, b_base)
+    assert feats.shape == (2, 50, 171)
+
+    # 1. Exact train/eval equivalence on softplus_bgm_carver (zero STE mismatch)
+    m_s.train()
+    r_tr, e_tr, c_tr, g_tr = m_s(feats)
+    m_s.eval()
+    r_ev, e_ev, c_ev, g_ev = m_s(feats)
+    assert torch.allclose(r_tr, r_ev, atol=1e-6)
+    assert torch.allclose(e_tr, e_ev, atol=1e-6)
+    assert torch.allclose(c_tr, c_ev, atol=1e-6)
+    assert torch.allclose(g_tr, g_ev, atol=1e-6)
+
+    # 2. Voiced-gated zero-mean rider_db: strictly 0.0 on silent tail frames
+    # Frames [30..49] are well inside the silent half beyond the 9-frame pooling kernel
+    assert float(r_ev[:, 30:, :].abs().max().item()) < 1e-6, (
+        f"Silent tail rider_db not zero: {float(r_ev[:, 30:, :].abs().max().item())}"
+    )
+    assert float(r_ev[:, :20, :].abs().max().item()) > 1e-4, "Active frames produced zero rider_db"
+
+    # Recompute exact v_gate to verify weighted zero-mean property
+    v_raw = feats[:, :, :71]
+    e_gate = torch.sigmoid((v_raw[:, :, 64:65] + 1.15) * 6.0)
+    rel_gate = torch.sigmoid((v_raw[:, :, 70:71] + 0.68) * 8.0)
+    raw_gate = e_gate * rel_gate * (0.20 + 0.80 * v_raw[:, :, 67:68].clamp(0.0, 1.0))
+    sm_gate = F.avg_pool1d(raw_gate.transpose(1, 2), kernel_size=9, stride=1, padding=4).transpose(1, 2)
+    v_gate = (F.relu(sm_gate - 0.03) * (1.0 / 0.97)).clamp(0.0, 1.0)
+    w_mean = ((r_ev * v_gate).sum(dim=1) / v_gate.sum(dim=1).clamp_min(1e-3)).abs().max().item()
+    assert w_mean < 1e-4, f"Voiced-gated rider_db weighted mean drift: {w_mean}"
+
+    # 3. Non-zero gradients into 64-dim global_head skip, 16-dim router mask_ctx, rider_head, bgm_cut_head
+    # Use 55% zero target frames to verify asymmetric Huber wakes up bgm_mid_cut_db
+    m_s.train()
+    cut_tgt = torch.zeros(2, 50, 8)
+    cut_tgt[:, :22, :] = 2.2  # 44% positive, 56% zero
+    pi, r_all, e_all, c_all, g_all = m_s.forward_all_experts(feats)
+    loss_moe, _ = crit.forward_moe(
+        console,
+        v_base,
+        b_base,
+        b_base + t_voc,
+        t_voc,
+        pi,
+        r_all,
+        e_all,
+        c_all,
+        g_all,
+        is_true_stem=torch.tensor([1.0, 1.0]),
+        bgm_cut_target_db=cut_tgt,
+        tau=0.35,
+        use_checkpoint=False,
+    )
+    assert torch.isfinite(loss_moe)
+    m_s.zero_grad(set_to_none=True)
+    loss_moe.backward()
+
+    g_skip_grad = float(m_s.experts[0].global_head[0].weight.grad[:, 512:].abs().sum().item())
+    r_ctx_grad = float(m_s.router[0].weight.grad[:, 1536:].abs().sum().item())
+    cut_b_grad = m_s.experts[0].bgm_cut_head[-1].bias.grad
+    assert g_skip_grad > 1e-6, f"64-dim global_head skip received zero grad: {g_skip_grad}"
+    assert r_ctx_grad > 1e-6, f"16-dim router mask_ctx received zero grad: {r_ctx_grad}"
+    assert cut_b_grad is not None and float(cut_b_grad.mean().item()) < -1e-4, (
+        f"Asymmetric Huber failed to pull bgm_cut_head upward under 56% zeros: {cut_b_grad}"
+    )
+
+    # 4. Verify 1-step optimizer sanity on synthetic bgm_cut_huber pulls cut > 0.5 dB under 55% zeros
+    cut_param = torch.nn.Parameter(torch.full((1, 50, 8), -0.80))
+    opt = torch.optim.Adam([cut_param], lr=0.15)
+    t_55 = torch.zeros(1, 50, 8)
+    t_55[:, :22, :] = 2.5
+    w_55 = torch.where(t_55 > 0.05, torch.full_like(t_55, 3.0), torch.ones_like(t_55))
+    for _ in range(40):
+        opt.zero_grad()
+        sp = F.softplus(cut_param * 3.0) * (1.0 / 3.0)
+        pred_c = 4.5 * torch.tanh(sp / 4.5)
+        l_c = (F.smooth_l1_loss(pred_c, t_55, beta=0.25, reduction="none") * w_55).mean()
+        l_c.backward()
+        opt.step()
+    with torch.no_grad():
+        final_c = 4.5 * torch.tanh((F.softplus(cut_param * 3.0) * (1.0 / 3.0)) / 4.5)
+    assert float(final_c.mean().item()) > 0.5, f"softplus+Huber collapsed: mean={float(final_c.mean())}"
+
+    # 5. Full 500-frame ONNX opset-17 export + runtime JSON + Singee manifest check
+    model_full.eval()
+    with tempfile.TemporaryDirectory(prefix="voxglue-v42-onnx-") as tmp:
+        pack_dir = export_pack(model_full, cfg_gen, out_dir=tmp, fmt="onnx")
+        rcfg = json.loads((pack_dir / "voxglue_config.json").read_text(encoding="utf-8"))
+        assert rcfg["version"] == "0.4.2"
+        assert rcfg["inputShape"] == [1, 500, 171]
+        assert rcfg["globalMaskingSkip"] is True
+        assert rcfg["voicedGatedRider"] is True
+        assert rcfg["softplusBgmCarver"] is True
+        assert rcfg["preAnchorVocalLufs"] is True
+        manifest_path = pack_dir / "model-manifest.json"
+        singee_manifest_cli = Path("/Users/zhaoziqian/singee/ops/manifest.py")
+        if singee_manifest_cli.is_file():
+            res = subprocess.run(
+                [sys.executable, str(singee_manifest_cli), "verify-model-manifest", "--manifest", str(manifest_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert res.returncode == 0, f"Singee manifest check failed: {res.stdout}\n{res.stderr}"
+
+    # 6. Backward compatibility: load existing local v4.1 checkpoint if present
+    v41_ckpt_path = root / ".runtime" / "v4_1" / "general_v4_1_best.pt"
+    if v41_ckpt_path.is_file():
+        cfg_v41 = VoxGlueConfig.from_yaml(root / "configs" / "voxglue_v4_1_general.yaml")
+        m_v41 = build_voxglue_model(cfg_v41)
+        ck = torch.load(v41_ckpt_path, map_location="cpu", weights_only=False)
+        m_v41.load_state_dict(ck["model_state_dict"], strict=True)
+
+
 if __name__ == "__main__":
     test_feature_extractor_shapes_and_ref_mask()
     print("[PASS] test_feature_extractor_shapes_and_ref_mask")
