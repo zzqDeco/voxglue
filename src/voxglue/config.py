@@ -123,6 +123,10 @@ class LossWeights:
 class TrainingConfig:
     vocal_profile: str = "general"  # "general" | "dfnet3"
     bgm_gain_aug_db: float = 0.0
+    bgm_gain_min_db: float | None = None
+    bgm_mid_mask_aug_db: float = 0.0
+    bgm_mid_mask_prob: float = 0.30
+    gate_pseudo_spatial: bool = False
     varispeed_semitones: float = 0.0
     batch_size: int = 12
     lr: float = 3.0e-4

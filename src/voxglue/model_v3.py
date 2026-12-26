@@ -228,7 +228,12 @@ class MixingExpertBranch(nn.Module):
         h = h + self.ffn(self.ffn_norm(h))
         h = self.out_norm(h)
 
-        rider_db = self.rider_max_db * torch.tanh(self.rider_head(h))
+        r_raw = self.rider_head(h)
+        r_centered = r_raw - r_raw.mean(dim=1, keepdim=True)
+        r_u = torch.tanh(r_centered)
+        r_zero = r_u - r_u.mean(dim=1, keepdim=True)
+        r_scale = r_zero.abs().amax(dim=1, keepdim=True).clamp_min(1.0)
+        rider_db = self.rider_max_db * (r_zero / r_scale)
         h_eq = F.avg_pool1d(
             h.transpose(1, 2),
             kernel_size=self.eq_pool,

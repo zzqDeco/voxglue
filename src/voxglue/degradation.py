@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 EPS = 1e-8
 
@@ -141,18 +143,27 @@ def apply_covariant_gain_aug(
     vocal_target_stereo: torch.Tensor,
     mix_target: torch.Tensor,
     span_db: float,
+    min_db: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Applies identical joint dB gain scaling to BGM, vocal target, and mix target.
 
     Preserves the exact vocal-to-BGM loudness ratio and keeps `bgm_stereo` as a physically
     consistent loudness anchor while clamping upward gain to avoid clipping `mix_target` above
-    `0.98` (below `DiffVoxConsole`'s `-1 dBFS` soft limiter ceiling).
+    `0.98` (below `DiffVoxConsole`'s `-1 dBFS` soft limiter ceiling). When `min_db` is set
+    (e.g. `-6.5` with `span_db=2.5`), allows asymmetric downward target headroom so unclipped
+    hot vocals up to `+11 dB` above target vocal level are represented during training.
     """
-    if span_db <= 0.0:
+    low_db = float(min_db) if min_db is not None else -float(span_db)
+    high_db = float(span_db)
+    if low_db == 0.0 and high_db == 0.0:
         return bgm_stereo, vocal_target_stereo, mix_target
+    if min_db is None and span_db <= 0.0:
+        return bgm_stereo, vocal_target_stereo, mix_target
+    lo = min(low_db, high_db)
+    hi = max(low_db, high_db)
     joint_db = torch.empty(
         bgm_stereo.shape[0], 1, 1, device=bgm_stereo.device, dtype=bgm_stereo.dtype
-    ).uniform_(-span_db, span_db)
+    ).uniform_(lo, hi)
     raw_scale = torch.pow(10.0, joint_db / 20.0)
     mix_peak = mix_target.abs().amax(dim=(1, 2), keepdim=True).clamp_min(1e-4)
     max_scale = (0.98 / mix_peak).clamp_min(1.0)
@@ -162,6 +173,71 @@ def apply_covariant_gain_aug(
         vocal_target_stereo * joint_scale,
         mix_target * joint_scale,
     )
+
+
+@torch.no_grad()
+def apply_bgm_mid_masking_aug(
+    bgm_stereo: torch.Tensor,
+    vocal_mono: torch.Tensor,
+    console: Any,
+    max_boost_db: float,
+    prob: float = 0.30,
+) -> torch.Tensor:
+    """Applies vocal-activity-gated minimum-phase Mid-presence congestion to `bgm_stereo`.
+
+    Uses `console._apply_min_phase_band_eq` with `console.bgm_cut_{real,imag}_basis` in reverse
+    (`+syn_boost_db`) so `DiffVoxConsole`'s dynamic Mid carver (`-bgm_mid_cut_db`) is its exact
+    minimum-phase inverse while leaving the Side channel untouched and keeping silent-vocal
+    frames at `0 dB` (preserving the broadband loudness anchor).
+    """
+    if max_boost_db <= 0.0 or prob <= 0.0:
+        return bgm_stereo
+    bsz, _, n_samples = bgm_stereo.shape
+    device = bgm_stereo.device
+    sel = torch.rand(bsz, device=device) < float(prob)
+    if not bool(sel.any().item()):
+        return bgm_stereo
+
+    idx = sel.nonzero(as_tuple=True)[0]
+    bgm_sub = bgm_stereo[idx]
+    voc_sub = vocal_mono[idx]
+    b_sub = int(idx.shape[0])
+
+    hop = int(console.hop_length)
+    t_frames = max(1, n_samples // hop)
+    v_pow = voc_sub.float().square().unsqueeze(1)
+    env = F.avg_pool1d(v_pow, kernel_size=hop * 2, stride=hop, padding=hop)[..., :t_frames].sqrt()
+    env = F.avg_pool1d(env, kernel_size=15, stride=1, padding=7)[..., :t_frames]
+    ref = env.quantile(0.90, dim=-1, keepdim=True).clamp_min(1e-3)
+    env_clean = (env - 1e-4).clamp_min(0.0)
+    act = (env_clean / (0.35 * ref + env_clean + EPS)).clamp(0.0, 1.0).transpose(1, 2)  # (B_sub, T, 1)
+
+    num_bands = int(console.bgm_cut_real_basis.shape[0])
+    k_grid = torch.arange(num_bands, device=device, dtype=torch.float32).view(1, 1, num_bands)
+    hi_center = max(0.6, float(max(1, num_bands - 1)) - 0.5)
+    center_k = torch.empty(b_sub, 1, 1, device=device, dtype=torch.float32).uniform_(0.5, hi_center)
+    band_prof = torch.exp(-0.5 * ((k_grid - center_k) / 1.15).square())
+    lo_boost = min(1.0, float(max_boost_db))
+    peak_db = torch.empty(b_sub, 1, 1, device=device, dtype=torch.float32).uniform_(
+        lo_boost, float(max_boost_db)
+    )
+    syn_boost_db = peak_db * band_prof * act  # (B_sub, T, K)
+
+    bgm_mid = 0.5 * (bgm_sub[:, 0, :] + bgm_sub[:, 1, :])
+    bgm_side = 0.5 * (bgm_sub[:, 0, :] - bgm_sub[:, 1, :])
+    bgm_mid_boosted = console._apply_min_phase_band_eq(
+        bgm_mid,
+        syn_boost_db.to(dtype=bgm_mid.dtype),
+        console.bgm_cut_real_basis,
+        console.bgm_cut_imag_basis,
+    )
+    bgm_sub_out = torch.stack([bgm_mid_boosted + bgm_side, bgm_mid_boosted - bgm_side], dim=1)
+    pk = bgm_sub_out.abs().amax(dim=(1, 2), keepdim=True).clamp_min(1e-4)
+    bgm_sub_out = torch.where(pk > 0.98, bgm_sub_out * (0.98 / pk), bgm_sub_out)
+
+    out = bgm_stereo.clone()
+    out[idx] = bgm_sub_out
+    return out
 
 
 @torch.no_grad()

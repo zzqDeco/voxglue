@@ -22,6 +22,7 @@ from voxglue.corpus_v3 import VoxGlueV3ShardDataset
 from voxglue.datasets import available_host_ram_gb
 from voxglue.degradation import (
     DryVocalDegrader,
+    apply_bgm_mid_masking_aug,
     apply_covariant_gain_aug,
     apply_covariant_varispeed_batch,
 )
@@ -233,6 +234,7 @@ def run_v3_training(args: argparse.Namespace) -> None:
     history: list[dict[str, Any]] = []
 
     local_latest = work_dir / "latest.pt"
+    local_best = work_dir / "best.pt"
     drive_latest = save_dir / "latest.pt"
     if args.resume:
         for cand in (local_latest, drive_latest):
@@ -247,6 +249,8 @@ def run_v3_training(args: argparse.Namespace) -> None:
                     scheduler.step()
                 print(f"[voxglue.train_v3] resumed from {cand} at epoch {start_epoch - 1}", flush=True)
                 break
+        if not local_best.is_file() and (save_dir / "best.pt").is_file():
+            _atomic_copy(save_dir / "best.pt", local_best)
 
     val_loader = DataLoader(val_ds, batch_size=cfg.training.batch_size, shuffle=False, num_workers=0, pin_memory=device.type == "cuda")
     amp_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
@@ -263,13 +267,26 @@ def run_v3_training(args: argparse.Namespace) -> None:
             t0 = time.perf_counter()
             in_stage2 = epoch > total_stage1
             if in_stage2 and not stage2_lr_reset:
+                best_src = local_best if local_best.is_file() else (save_dir / "best.pt")
+                if best_src.is_file():
+                    best_ckpt = torch.load(best_src, map_location="cpu", weights_only=False)
+                    model.load_state_dict(best_ckpt["model_state_dict"])
+                    print(
+                        f"[voxglue.train_v3] reloaded Stage-1 best checkpoint ({best_src}, "
+                        f"val={best_ckpt.get('best_val_loss')}) for Stage-2 polish",
+                        flush=True,
+                    )
                 for pg in optimizer.param_groups:
-                    pg["lr"] = cfg.training.lr * 0.2
+                    pg["lr"] = cfg.training.lr * 0.12
                 scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-                    optimizer, T_max=max(1, total_stage2), eta_min=cfg.training.lr * 0.03
+                    optimizer, T_max=max(1, total_stage2), eta_min=cfg.training.lr * 0.02
                 )
                 stage2_lr_reset = True
-                print(f"[voxglue.train_v3] === Entering Stage 2B (100% pure lossless true_stem polish, lr={cfg.training.lr * 0.2:.2e}) ===", flush=True)
+                print(
+                    f"[voxglue.train_v3] === Entering Stage 2B (100% pure lossless true_stem polish, "
+                    f"lr={cfg.training.lr * 0.12:.2e} -> {cfg.training.lr * 0.02:.2e}) ===",
+                    flush=True,
+                )
 
             if in_stage2:
                 train_loader = DataLoader(
@@ -324,12 +341,29 @@ def run_v3_training(args: argparse.Namespace) -> None:
                         deterministic=False,
                     )
 
-                if cfg.training.bgm_gain_aug_db > 0.0:
+                if cfg.training.bgm_gain_aug_db > 0.0 or (
+                    cfg.training.bgm_gain_min_db is not None and cfg.training.bgm_gain_min_db < 0.0
+                ):
                     bgm_st, v_tgt, mix_tgt = apply_covariant_gain_aug(
-                        bgm_st, v_tgt, mix_tgt, cfg.training.bgm_gain_aug_db
+                        bgm_st,
+                        v_tgt,
+                        mix_tgt,
+                        cfg.training.bgm_gain_aug_db,
+                        min_db=cfg.training.bgm_gain_min_db,
                     )
                 vocal_dry = degrader(v_mono)
-                features = extractor.extract(vocal_dry, bgm_st)
+                bgm_in = (
+                    apply_bgm_mid_masking_aug(
+                        bgm_st,
+                        vocal_dry,
+                        console,
+                        cfg.training.bgm_mid_mask_aug_db,
+                        prob=cfg.training.bgm_mid_mask_prob,
+                    )
+                    if cfg.training.bgm_mid_mask_aug_db > 0.0
+                    else bgm_st
+                )
+                features = extractor.extract(vocal_dry, bgm_in)
 
                 optimizer.zero_grad(set_to_none=True)
                 if use_amp and scaler is not None:
@@ -343,7 +377,7 @@ def run_v3_training(args: argparse.Namespace) -> None:
                     loss, metrics = criterion.forward_moe(
                         console,
                         vocal_dry,
-                        bgm_st,
+                        bgm_in,
                         mix_tgt,
                         v_tgt,
                         pi,
@@ -356,6 +390,7 @@ def run_v3_training(args: argparse.Namespace) -> None:
                         balance_weight=cfg.training.moe_balance_weight,
                         min_resp=min_resp,
                         use_checkpoint=use_moe_checkpoint,
+                        gate_pseudo_spatial=cfg.training.gate_pseudo_spatial,
                     )
                     scaler.scale(loss).backward()
                     scaler.unscale_(optimizer)
@@ -367,7 +402,7 @@ def run_v3_training(args: argparse.Namespace) -> None:
                     loss, metrics = criterion.forward_moe(
                         console,
                         vocal_dry,
-                        bgm_st,
+                        bgm_in,
                         mix_tgt,
                         v_tgt,
                         pi,
@@ -380,6 +415,7 @@ def run_v3_training(args: argparse.Namespace) -> None:
                         balance_weight=cfg.training.moe_balance_weight,
                         min_resp=min_resp,
                         use_checkpoint=use_moe_checkpoint,
+                        gate_pseudo_spatial=cfg.training.gate_pseudo_spatial,
                     )
                     loss.backward()
                     torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.training.grad_clip_norm)
@@ -490,7 +526,6 @@ def run_v3_training(args: argparse.Namespace) -> None:
                 "history": list(history),
             }
             _atomic_torch_save(ckpt_payload, local_latest)
-            local_best = work_dir / "best.pt"
             if is_best:
                 _atomic_torch_save(ckpt_payload, local_best)
 

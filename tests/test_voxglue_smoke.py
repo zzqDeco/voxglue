@@ -754,6 +754,121 @@ def test_v3_phase2_gpu_varispeed_and_shared_cache() -> None:
         assert torch.allclose(g_all[b_idx, top1], g0, atol=1e-6)
 
 
+def test_v3_1_zero_mean_rider_mid_mask_and_spatial_gate() -> None:
+    from voxglue.degradation import apply_bgm_mid_masking_aug
+
+    # 1. Zero-mean DC-decoupled rider_db bounds + ONNX opset-17 export & Singee manifest check
+    cfg = VoxGlueConfig.from_yaml(Path(__file__).resolve().parents[1] / "configs" / "voxglue_v3_dfnet3.yaml")
+    assert cfg.version == "0.3.0"
+    assert cfg.training.bgm_gain_min_db is None
+    assert cfg.training.bgm_mid_mask_aug_db == 0.0
+    assert cfg.training.gate_pseudo_spatial is False
+
+    model = build_voxglue_model(cfg).eval()
+    # Test asymmetric bursty input AND extreme constant-logit saturation cheat (+25 bias)
+    x_asym = torch.zeros(2, cfg.audio.window_frames, cfg.audio.total_feat_dim)
+    x_asym[0, :50, :] = -10.0
+    x_asym[0, 50:, :] = 5.0
+    x_asym[1, :, :] = 3.0
+    with torch.no_grad():
+        _, r_all, _, _, _ = model.forward_all_experts(x_asym)
+        r_top, _, _, _ = model(x_asym)
+    assert r_all.mean(dim=2).abs().max() < 1e-5, f"Non-zero rider DC mean: {r_all.mean(dim=2)}"
+    assert r_top.mean(dim=1).abs().max() < 1e-5
+    assert r_all.abs().max() <= cfg.model.rider_max_db + 1e-5
+
+    # Verify constant huge logit bias (+25) cannot rail-saturate rider_db to +6 dB (must stay 0.0 dB)
+    exp0 = model.experts[0]
+    orig_w = exp0.rider_head[-1].weight.detach().clone()
+    orig_b = exp0.rider_head[-1].bias.detach().clone()
+    try:
+        with torch.no_grad():
+            exp0.rider_head[-1].weight.zero_()
+            exp0.rider_head[-1].bias.fill_(25.0)
+            r_sat, _, _, _ = exp0(torch.randn(2, 100, cfg.model.d_model))
+        assert r_sat.abs().max() < 1e-6, f"Constant-logit bias leaked into rider_db: {r_sat.abs().max()}"
+    finally:
+        with torch.no_grad():
+            exp0.rider_head[-1].weight.copy_(orig_w)
+            exp0.rider_head[-1].bias.copy_(orig_b)
+
+    with tempfile.TemporaryDirectory(prefix="voxglue-v31-onnx-") as tmp:
+        pack_dir = export_pack(model, cfg, out_dir=tmp, fmt="onnx")
+        manifest_path = pack_dir / "model-manifest.json"
+        singee_manifest_cli = Path("/Users/zhaoziqian/singee/ops/manifest.py")
+        if singee_manifest_cli.is_file():
+            res = subprocess.run(
+                [sys.executable, str(singee_manifest_cli), "verify-model-manifest", "--manifest", str(manifest_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert res.returncode == 0, f"Singee manifest check failed: {res.stdout}\n{res.stderr}"
+
+    # 2. Asymmetric covariant gain aug linearity & vocal-gated minimum-phase Mid-masking aug
+    cfg_small = VoxGlueConfig.from_dict(cfg.to_dict())
+    cfg_small.audio.window_frames = 50
+    cfg_small.audio.vocal_eq_pool_factor = 10
+    cfg_small.model.d_model = 64
+    cfg_small.model.n_heads = 4
+    cfg_small.model.n_blocks = 2
+    cfg_small.model.conv2d_channels = 8
+    console = DiffVoxConsole(cfg_small, reverb_ir_sec=0.35).eval()
+
+    n_samples = cfg_small.audio.window_samples
+    torch.manual_seed(99)
+    bgm = torch.randn(2, 2, n_samples) * 0.08
+    voc_t = torch.randn(2, 2, n_samples) * 0.06
+    mix_t = bgm + voc_t
+    bgm_g, voc_g, mix_g = apply_covariant_gain_aug(bgm, voc_t, mix_t, span_db=2.5, min_db=-6.5)
+    assert torch.allclose(mix_g, bgm_g + voc_g, atol=1e-5)
+
+    # Item 0: pure silence vocal -> bgm untouched; Item 1: active vocal in second half -> Mid boosted, Side untouched
+    voc_mask_test = torch.zeros(2, n_samples)
+    voc_mask_test[1, n_samples // 2 :] = torch.randn(n_samples - n_samples // 2) * 0.15
+    bgm_aug = apply_bgm_mid_masking_aug(bgm, voc_mask_test, console, max_boost_db=2.4, prob=1.0)
+    side_in = 0.5 * (bgm[:, 0] - bgm[:, 1])
+    side_out = 0.5 * (bgm_aug[:, 0] - bgm_aug[:, 1])
+    assert torch.allclose(side_in, side_out, atol=1e-5), "Mid-masking aug altered Side channel"
+    assert torch.allclose(bgm[0], bgm_aug[0], atol=1e-4), "Pure silence vocal altered BGM"
+    mid_in_active = 0.5 * (bgm[1, 0, n_samples // 2 + 4096 :] + bgm[1, 1, n_samples // 2 + 4096 :])
+    mid_out_active = 0.5 * (bgm_aug[1, 0, n_samples // 2 + 4096 :] + bgm_aug[1, 1, n_samples // 2 + 4096 :])
+    assert float(mid_out_active.pow(2).mean()) > float(mid_in_active.pow(2).mean()), "Active Mid was not boosted"
+
+    # 3. Path-2 pseudo-stem spatial send gate blocks false anti-reverb gradient on global_head bias[6:8]
+    m_small = build_voxglue_model(cfg_small).train()
+    extractor = VoxGlueFeatureExtractor(cfg_small.audio)
+    criterion = VoxGlueLoss(cfg_small.training.loss_weights, sample_rate_hz=cfg_small.audio.sample_rate_hz)
+    v_dry = torch.randn(2, n_samples) * 0.06
+    feats = extractor.extract(v_dry, bgm)
+
+    # All pseudo stems -> exact 0.0 gradient on er_send & reverb_send (indices 6, 7)
+    m_small.zero_grad(set_to_none=True)
+    pi, r_all, e_all, c_all, g_all = m_small.forward_all_experts(feats)
+    loss_pseudo, _ = criterion.forward_moe(
+        console, v_dry, bgm, mix_t, voc_t, pi, r_all, e_all, c_all, g_all,
+        is_true_stem=torch.tensor([0.0, 0.0]), tau=0.35, use_checkpoint=False,
+        gate_pseudo_spatial=True,
+    )
+    loss_pseudo.backward()
+    for exp in m_small.experts:
+        g_bias = exp.global_head[-1].bias.grad
+        assert g_bias is not None
+        assert float(g_bias[6:8].abs().max().item()) == 0.0, f"Pseudo stem leaked spatial grad: {g_bias[6:8]}"
+
+    # Mixed true stem -> non-zero finite spatial gradient on er_send & reverb_send
+    m_small.zero_grad(set_to_none=True)
+    pi, r_all, e_all, c_all, g_all = m_small.forward_all_experts(feats)
+    loss_true, _ = criterion.forward_moe(
+        console, v_dry, bgm, mix_t, voc_t, pi, r_all, e_all, c_all, g_all,
+        is_true_stem=torch.tensor([1.0, 0.0]), tau=0.35, use_checkpoint=False,
+        gate_pseudo_spatial=True,
+    )
+    loss_true.backward()
+    max_spatial_grad = max(float(exp.global_head[-1].bias.grad[6:8].abs().max().item()) for exp in m_small.experts)
+    assert max_spatial_grad > 1e-6, f"True stem produced near-zero spatial grad: {max_spatial_grad}"
+
+
 if __name__ == "__main__":
     test_feature_extractor_shapes_and_ref_mask()
     print("[PASS] test_feature_extractor_shapes_and_ref_mask")
@@ -777,6 +892,8 @@ if __name__ == "__main__":
     print("[PASS] test_roformer_two_window_prescreen_reuse_and_early_reject")
     test_v3_phase2_gpu_varispeed_and_shared_cache()
     print("[PASS] test_v3_phase2_gpu_varispeed_and_shared_cache")
+    test_v3_1_zero_mean_rider_mid_mask_and_spatial_gate()
+    print("[PASS] test_v3_1_zero_mean_rider_mid_mask_and_spatial_gate")
     test_onnx_export_and_manifest_schema()
     print("[PASS] test_onnx_export_and_manifest_schema")
     print("ALL VOXGLUE SMOKE TESTS PASSED")

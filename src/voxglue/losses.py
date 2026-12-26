@@ -316,6 +316,7 @@ class VoxGlueLoss(nn.Module):
         balance_weight: float = 0.03,
         min_resp: float = 0.0,
         use_checkpoint: bool = True,
+        gate_pseudo_spatial: bool = False,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         """Memory-safe Soft-EM MoE surrogate loss across all M experts with dynamic pseudo-stem vocal masking.
 
@@ -349,12 +350,24 @@ class VoxGlueLoss(nn.Module):
             e_db: torch.Tensor,
             c_db: torch.Tensor,
             g_p: torch.Tensor,
+            t_mask: torch.Tensor,
         ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-            mix_p, voc_wet, _ = console(v_in, b_in, r_db, e_db, c_db, g_p)
+            if gate_pseudo_spatial:
+                t_col = t_mask.unsqueeze(-1)
+                g_eff = torch.cat([g_p[:, :6], g_p[:, 6:8] * t_col, g_p[:, 8:]], dim=-1)
+            else:
+                g_eff = g_p
+            mix_p, voc_wet, _ = console(v_in, b_in, r_db, e_db, c_db, g_eff)
             mix_l, ms_l = self.mr_stft.forward_stereo_and_mid_side_per_item(mix_p, cached_mix_targets)
             loud_l = short_term_loudness_loss_per_item(mix_p, cached_loud_targets, self.sample_rate_hz)
             if cached_voc_targets is not None:
-                voc_l = self.mr_stft.forward_stereo_per_item(voc_wet, cached_voc_targets) * true_mask
+                if gate_pseudo_spatial:
+                    voc_lr, voc_ms = self.mr_stft.forward_stereo_and_mid_side_per_item(
+                        voc_wet, cached_voc_targets
+                    )
+                    voc_l = (0.55 * voc_lr + 0.45 * voc_ms) * t_mask
+                else:
+                    voc_l = self.mr_stft.forward_stereo_per_item(voc_wet, cached_voc_targets) * t_mask
             else:
                 voc_l = mix_l.new_zeros((bsz,))
             smooth_l = (
@@ -388,10 +401,12 @@ class VoxGlueLoss(nn.Module):
             g_m = global_all[:, m_idx].float()
             if do_ckpt:
                 tot_m, mix_m, ms_m, voc_m, loud_m, sm_m = grad_checkpoint(
-                    _eval_expert, v_f, b_f, r_m, e_m, c_m, g_m, use_reentrant=False
+                    _eval_expert, v_f, b_f, r_m, e_m, c_m, g_m, true_mask, use_reentrant=False
                 )
             else:
-                tot_m, mix_m, ms_m, voc_m, loud_m, sm_m = _eval_expert(v_f, b_f, r_m, e_m, c_m, g_m)
+                tot_m, mix_m, ms_m, voc_m, loud_m, sm_m = _eval_expert(
+                    v_f, b_f, r_m, e_m, c_m, g_m, true_mask
+                )
             tot_list.append(tot_m)
             mix_list.append(mix_m)
             ms_list.append(ms_m)
