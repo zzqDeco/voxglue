@@ -168,18 +168,20 @@ def run_v3_training(args: argparse.Namespace) -> None:
     train_shards, val_shard = _stage_shards_locally(corpus_dir, shard_cache_dir)
 
     avail_ram = available_host_ram_gb()
-    # Size LRU shard cache from actual shard byte sizes while reserving >= 22 GiB host RAM headroom
+    # Size LRU shard cache accounting for profile-aware in-memory compaction while reserving >= 22 GiB RAM headroom
     total_shard_gb = sum(p.stat().st_size for p in train_shards) / (1024.0**3)
-    avg_shard_gb = max(0.35, total_shard_gb / max(1, len(train_shards)))
+    compact_factor = 0.70 if cfg.training.vocal_profile != "dfnet3" else 0.84
+    eff_shard_gb = total_shard_gb * compact_factor
+    avg_shard_gb = max(0.30, eff_shard_gb / max(1, len(train_shards)))
     usable_ram_gb = max(6.0, avail_ram - 22.0)
-    if total_shard_gb * 1.10 <= usable_ram_gb:
+    if eff_shard_gb * 1.08 <= usable_ram_gb:
         max_cached = len(train_shards)
     else:
-        max_cached = max(4, min(len(train_shards), int(usable_ram_gb / (avg_shard_gb * 1.15))))
+        max_cached = max(4, min(len(train_shards), int(usable_ram_gb / (avg_shard_gb * 1.12))))
     print(
-        f"[voxglue.train_v3] staged {len(train_shards)} shards ({total_shard_gb:.1f} GiB) + gold val "
-        f"({time.perf_counter() - t_stage0:.1f}s) | MemAvailable={avail_ram:.1f} GiB -> "
-        f"max_cached_shards={max_cached}, gpu_varispeed={gpu_varispeed}",
+        f"[voxglue.train_v3] staged {len(train_shards)} shards (disk={total_shard_gb:.1f} GiB, "
+        f"compact_ram~={eff_shard_gb:.1f} GiB) + gold val ({time.perf_counter() - t_stage0:.1f}s) | "
+        f"MemAvailable={avail_ram:.1f} GiB -> max_cached_shards={max_cached}, gpu_varispeed={gpu_varispeed}",
         flush=True,
     )
 

@@ -1691,6 +1691,24 @@ def test_stratified_shard_block_sampler_zero_thrash() -> None:
         assert half1_tiers == {0, 1, 2, 3}, f"First half missing tiers: {half1_tiers}"
         assert half2_tiers == {0, 1, 2, 3}, f"Second half missing tiers: {half2_tiers}"
 
+        # Verify in-memory compaction: drops unused voc_df3_i16 and redundant pseudo_stereo mix_i16
+        # while reconstructing pseudo_stereo mix_stereo within <= 2 int16 LSBs and keeping true_stem/studio_fx mix_i16 intact
+        ds_all = VoxGlueV3ShardDataset(
+            paths,
+            vocal_profile="general",
+            target_samples=1024,
+            max_cached_shards=10,
+            defer_varispeed_to_device=True,
+        )
+        assert "mix_i16" in ds_all._cache[0][0] and "voc_df3_i16" not in ds_all._cache[0][0]  # true_stem
+        assert "mix_i16" in ds_all._cache[2][0] and "voc_df3_i16" not in ds_all._cache[2][0]  # studio_fx
+        assert "mix_i16" not in ds_all._cache[4][0] and "voc_df3_i16" not in ds_all._cache[4][0]  # pseudo_stereo
+        orig_pst_mix = torch.load(paths[4], map_location="cpu", weights_only=False)["windows"][0]["mix_i16"]
+        pst_idx = next(i for i, (si, wi, _, _) in enumerate(ds_all.index) if si == 4 and wi == 0)
+        recon_pst_mix = ds_all[pst_idx]["mix_stereo"]
+        max_lsb = int((recon_pst_mix.to(torch.int32) - orig_pst_mix.to(torch.int32)).abs().max().item())
+        assert max_lsb <= 2, f"pseudo_stereo mix_i16 reconstruction drift: {max_lsb} LSB"
+
 
 if __name__ == "__main__":
     test_feature_extractor_shapes_and_ref_mask()

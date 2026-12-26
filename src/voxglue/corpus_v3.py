@@ -1565,6 +1565,29 @@ def build_open_corpus_v3(
 class _StratifiedShardBlockSampler(Sampler[int]):
     """Tier-stratified shard-block weighted sampler eliminating LRU shard thrashing on large corpora."""
 
+    @staticmethod
+    def _classify_window(w: dict[str, Any]) -> tuple[int, int]:
+        is_true = int(w.get("is_true_stem", 1))
+        if is_true == 1:
+            return 1, 2
+        stier = str(w.get("source_tier", ""))
+        if stier == "studio_fx":
+            return 0, 1
+        vc = w.get("voc_clean_i16")
+        if stier == "pseudo_stereo" or (vc is not None and vc.shape[0] == 2):
+            return 0, 3
+        return 0, 0
+
+    @staticmethod
+    def _compact_window_inplace(w: dict[str, Any], vocal_profile: str, tier_code: int) -> None:
+        """Drops unused profile stems & algebraically redundant stereo-pseudo mix_i16 in RAM only."""
+        if vocal_profile == "dfnet3":
+            w.pop("voc_raw_dry_i16", None)
+        else:
+            w.pop("voc_df3_i16", None)
+        if tier_code == 3 and "bgm_i16" in w and "voc_clean_i16" in w and w["voc_clean_i16"].shape[0] == 2:
+            w.pop("mix_i16", None)
+
     def __init__(
         self,
         weights: list[float],
@@ -1633,6 +1656,29 @@ class _StratifiedShardBlockSampler(Sampler[int]):
 class VoxGlueV3ShardDataset(Dataset[dict[str, torch.Tensor]]):
     """Memory-efficient shard dataset supporting `general` & `dfnet3`, true/pseudo filtering & covariant varispeed."""
 
+    @staticmethod
+    def _classify_window(w: dict[str, Any]) -> tuple[int, int]:
+        is_true = int(w.get("is_true_stem", 1))
+        if is_true == 1:
+            return 1, 2
+        stier = str(w.get("source_tier", ""))
+        if stier == "studio_fx":
+            return 0, 1
+        vc = w.get("voc_clean_i16")
+        if stier == "pseudo_stereo" or (vc is not None and vc.shape[0] == 2):
+            return 0, 3
+        return 0, 0
+
+    @staticmethod
+    def _compact_window_inplace(w: dict[str, Any], vocal_profile: str, tier_code: int) -> None:
+        """Drops unused profile stems & algebraically redundant stereo-pseudo mix_i16 in RAM only."""
+        if vocal_profile == "dfnet3":
+            w.pop("voc_raw_dry_i16", None)
+        else:
+            w.pop("voc_df3_i16", None)
+        if tier_code == 3 and "bgm_i16" in w and "voc_clean_i16" in w and w["voc_clean_i16"].shape[0] == 2:
+            w.pop("mix_i16", None)
+
     def __init__(
         self,
         shard_paths: list[Path],
@@ -1677,18 +1723,6 @@ class VoxGlueV3ShardDataset(Dataset[dict[str, torch.Tensor]]):
         self._lru: list[int] = []
         self._shard_tiers: list[int] = [0] * len(self.shard_paths)
 
-        def _classify_window(w: dict[str, Any]) -> tuple[int, int]:
-            is_true = int(w.get("is_true_stem", 1))
-            if is_true == 1:
-                return 1, 2
-            stier = str(w.get("source_tier", ""))
-            if stier == "studio_fx":
-                return 0, 1
-            vc = w.get("voc_clean_i16")
-            if stier == "pseudo_stereo" or (vc is not None and vc.shape[0] == 2):
-                return 0, 3
-            return 0, 0
-
         def _dominant_shard_tier(meta: list[tuple[int, int]]) -> int:
             tiers = {tc for _, tc in meta}
             if 2 in tiers:
@@ -1700,19 +1734,24 @@ class VoxGlueV3ShardDataset(Dataset[dict[str, torch.Tensor]]):
             return 0
 
         if len(self.shard_paths) >= 4 and self.max_cached_shards >= len(self.shard_paths):
-            def _load_shard(args: tuple[int, Path]) -> tuple[int, list[dict[str, Any]]]:
+            def _load_shard(args: tuple[int, Path]) -> tuple[int, list[dict[str, Any]], list[tuple[int, int]]]:
                 si, sp = args
                 payload = torch.load(sp, map_location="cpu", weights_only=False)
-                return si, payload["windows"]
+                wins = payload["windows"]
+                meta: list[tuple[int, int]] = []
+                for w in wins:
+                    is_t, tc = self._classify_window(w)
+                    self._compact_window_inplace(w, self.vocal_profile, tc)
+                    meta.append((is_t, tc))
+                return si, wins, meta
 
             n_workers = min(8, max(1, os.cpu_count() or 4))
-            loaded: dict[int, list[dict[str, Any]]] = {}
+            loaded: dict[int, tuple[list[dict[str, Any]], list[tuple[int, int]]]] = {}
             with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as pool:
-                for si, wins in pool.map(_load_shard, enumerate(self.shard_paths)):
-                    loaded[si] = wins
+                for si, wins, meta in pool.map(_load_shard, enumerate(self.shard_paths)):
+                    loaded[si] = (wins, meta)
             for si in range(len(self.shard_paths)):
-                wins = loaded[si]
-                meta = [_classify_window(w) for w in wins]
+                wins, meta = loaded[si]
                 self._shard_tiers[si] = _dominant_shard_tier(meta)
                 for wi, (is_true, tc) in enumerate(meta):
                     if true_stem_only and is_true == 0:
@@ -1721,12 +1760,17 @@ class VoxGlueV3ShardDataset(Dataset[dict[str, torch.Tensor]]):
                 self._cache[si] = wins
                 self._lru.append(si)
         elif len(self.shard_paths) >= 4:
-            # Bounded 4-worker parallel metadata scan: caches first max_cached_shards, drops the rest immediately
+            # Bounded 4-worker parallel metadata scan: caches first max_cached_shards compacted, drops the rest immediately
             def _scan_shard(args: tuple[int, Path, bool]) -> tuple[int, list[dict[str, Any]] | None, list[tuple[int, int]]]:
                 si, sp, keep = args
                 payload = torch.load(sp, map_location="cpu", weights_only=False)
                 wins = payload["windows"]
-                meta = [_classify_window(w) for w in wins]
+                meta: list[tuple[int, int]] = []
+                for w in wins:
+                    is_t, tc = self._classify_window(w)
+                    if keep:
+                        self._compact_window_inplace(w, self.vocal_profile, tc)
+                    meta.append((is_t, tc))
                 if keep:
                     return si, wins, meta
                 del payload, wins
@@ -1751,9 +1795,10 @@ class VoxGlueV3ShardDataset(Dataset[dict[str, torch.Tensor]]):
             for si, sp in enumerate(self.shard_paths):
                 payload = torch.load(sp, map_location="cpu", weights_only=False)
                 wins = payload["windows"]
-                meta = [_classify_window(w) for w in wins]
+                meta = [self._classify_window(w) for w in wins]
                 self._shard_tiers[si] = _dominant_shard_tier(meta)
                 for wi, (is_true, tc) in enumerate(meta):
+                    self._compact_window_inplace(wins[wi], self.vocal_profile, tc)
                     if true_stem_only and is_true == 0:
                         continue
                     self.index.append((si, wi, is_true, tc))
@@ -1836,6 +1881,9 @@ class VoxGlueV3ShardDataset(Dataset[dict[str, torch.Tensor]]):
             self._cache.pop(evict, None)
         payload = torch.load(self.shard_paths[shard_i], map_location="cpu", weights_only=False)
         wins = payload["windows"]
+        for w in wins:
+            _, tc = self._classify_window(w)
+            self._compact_window_inplace(w, self.vocal_profile, tc)
         self._cache[shard_i] = wins
         self._lru.append(shard_i)
         return wins
@@ -1847,10 +1895,15 @@ class VoxGlueV3ShardDataset(Dataset[dict[str, torch.Tensor]]):
         voc_sup_w = 1.0 if tier_code in (1, 2) else (0.65 if tier_code == 3 else 0.0)
 
         if self.defer_varispeed_to_device:
-            mix_i16 = w["mix_i16"]
             bgm_i16 = w["bgm_i16"]
             vc_raw = w["voc_clean_i16"]
             voc_target_i16 = vc_raw.expand(2, -1) if vc_raw.shape[0] == 1 else vc_raw
+            mix_i16 = w.get("mix_i16")
+            if mix_i16 is None:
+                n_m = min(bgm_i16.shape[-1], voc_target_i16.shape[-1])
+                mix_i16 = (
+                    bgm_i16[:, :n_m].to(torch.int32) + voc_target_i16[:, :n_m].to(torch.int32)
+                ).clamp_(-32767, 32767).to(torch.int16)
             if self.vocal_profile == "dfnet3" and "voc_df3_i16" in w:
                 voc_in_i16 = w["voc_df3_i16"]
             elif "voc_raw_dry_i16" in w:
@@ -1874,7 +1927,6 @@ class VoxGlueV3ShardDataset(Dataset[dict[str, torch.Tensor]]):
                 "vocal_sup_weight": torch.tensor(voc_sup_w, dtype=torch.float32),
             }
 
-        mix_st = _i16_to_float(w["mix_i16"])
         bgm_st = _i16_to_float(w["bgm_i16"])
         voc_clean_raw = _i16_to_float(w["voc_clean_i16"])
         if voc_clean_raw.shape[0] == 1:
@@ -1883,6 +1935,11 @@ class VoxGlueV3ShardDataset(Dataset[dict[str, torch.Tensor]]):
         else:
             voc_target_st = voc_clean_raw
             voc_clean_mono = 0.5 * (voc_clean_raw[0] + voc_clean_raw[1])
+        if "mix_i16" in w:
+            mix_st = _i16_to_float(w["mix_i16"])
+        else:
+            n_m = min(bgm_st.shape[-1], voc_target_st.shape[-1])
+            mix_st = (bgm_st[:, :n_m] + voc_target_st[:, :n_m]).clamp(-1.0, 1.0)
 
         if self.vocal_profile == "dfnet3" and "voc_df3_i16" in w:
             voc_in_mono = _i16_to_float(w["voc_df3_i16"])
