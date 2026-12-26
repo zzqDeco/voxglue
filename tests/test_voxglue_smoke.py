@@ -642,6 +642,135 @@ def test_roformer_two_window_prescreen_reuse_and_early_reject() -> None:
     assert torch.allclose(mix_f, mix_b, atol=1e-5)
 
 
+def test_roformer_segmented_windows_bit_exact_ola_equivalence() -> None:
+    import math
+    import torch.nn.functional as F
+    from voxglue.roformer_separator import ROFORMER_SR, TARGET_SR, RoFormerVocalSeparator
+
+    try:
+        import torchaudio
+
+        def _make_resampler() -> torch.nn.Module:
+            return torchaudio.transforms.Resample(orig_freq=ROFORMER_SR, new_freq=TARGET_SR)
+    except ImportError:
+        class _WindowedSincResampler(torch.nn.Module):
+            """Pure-PyTorch shift-invariant windowed-sinc 44.1k->48k resampler matching Resample zero-padding."""
+
+            def __init__(self, orig_freq: int = ROFORMER_SR, new_freq: int = TARGET_SR, half_width: int = 6) -> None:
+                super().__init__()
+                self.orig_freq = orig_freq
+                self.new_freq = new_freq
+                self.half_width = half_width
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                n_in = x.shape[-1]
+                n_out = math.ceil(n_in * self.new_freq / self.orig_freq)
+                pos = torch.arange(n_out, dtype=torch.float64, device=x.device) * (
+                    float(self.orig_freq) / float(self.new_freq)
+                )
+                center = torch.floor(pos).to(torch.long)
+                x_pad = F.pad(x, (self.half_width, self.half_width + 1))
+                out = torch.zeros((*x.shape[:-1], n_out), dtype=x.dtype, device=x.device)
+                hw = float(self.half_width)
+                for k in range(-self.half_width, self.half_width + 1):
+                    dt = (pos - (center.to(torch.float64) + float(k))).to(torch.float32)
+                    w = torch.sinc(dt) * (0.5 + 0.5 * torch.cos(math.pi * dt.clamp(-hw, hw) / hw))
+                    w = torch.where(dt.abs() < hw, w, torch.zeros_like(w))
+                    idx = (center + k + self.half_width).clamp(0, x_pad.shape[-1] - 1)
+                    out = out + x_pad.index_select(-1, idx) * w
+                return out
+
+        def _make_resampler() -> torch.nn.Module:
+            return _WindowedSincResampler()
+
+    class _CenterVocalBandModel(torch.nn.Module):
+        """Chunk-level spectral mid-band vocal extractor (mirrors MelBandRoformer's fixed-chunk STFT context)."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.batch_sizes: list[int] = []
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            self.batch_sizes.append(int(x.shape[0]))
+            mid = 0.5 * (x[:, 0] + x[:, 1])  # (B, chunk)
+            # Chunk-level rFFT bandpass (250 Hz - 4000 Hz) so Hann OLA overlap genuinely matters
+            spec = torch.fft.rfft(mid, dim=-1)
+            freqs = torch.fft.rfftfreq(mid.shape[-1], d=1.0 / float(ROFORMER_SR), device=x.device)
+            mask = ((freqs >= 250.0) & (freqs <= 4000.0)).to(spec.dtype)
+            voc = torch.fft.irfft(spec * mask.unsqueeze(0), n=mid.shape[-1], dim=-1)
+            return torch.stack([voc, voc], dim=1)
+
+    def _make_sep() -> tuple[RoFormerVocalSeparator, _CenterVocalBandModel]:
+        sep = RoFormerVocalSeparator.__new__(RoFormerVocalSeparator)
+        sep.chunk_size = ROFORMER_SR * 8
+        sep.hop_size = sep.chunk_size // 2
+        sep.device = torch.device("cpu")
+        sep.window_batch_size = 32
+        sep.amp_dtype = torch.float32
+        sep.ola_win = torch.hann_window(sep.chunk_size, dtype=torch.float32)
+        sep._resampler_44k_to_48k = _make_resampler()
+        model = _CenterVocalBandModel()
+        sep.model = model
+        return sep, model
+
+    # 180s stereo song (~46 grid windows): singing in [0..36s], [60..96s], [120..180s],
+    # loud pure-accompaniment instrumental solos in [36..60s] and [96..120s]
+    n_sec = 180
+    n_samples = ROFORMER_SR * n_sec
+    t = torch.arange(n_samples, dtype=torch.float32) / float(ROFORMER_SR)
+    voc_env = torch.ones_like(t)
+    voc_env[36 * ROFORMER_SR : 60 * ROFORMER_SR] = 0.0
+    voc_env[96 * ROFORMER_SR : 120 * ROFORMER_SR] = 0.0
+    voc_mono = voc_env * 0.14 * torch.sin(2.0 * 3.14159265 * 440.0 * t)
+    bgm_env = torch.where(voc_env > 0.5, torch.full_like(t, 0.22), torch.full_like(t, 0.35))
+    bgm_side = bgm_env * (
+        0.65 * torch.sin(2.0 * 3.14159265 * 110.0 * t)
+        + 0.35 * torch.sin(2.0 * 3.14159265 * 880.0 * t)
+    )
+    mix_inst = torch.stack([bgm_side, -bgm_side], dim=0).contiguous()
+    mix_song = torch.stack([voc_mono + bgm_side, voc_mono - bgm_side], dim=0).contiguous()
+
+    # 1. Pure-instrumental 180s song early-rejects in a single 2-window prescreen batch
+    sep_inst, m_inst = _make_sep()
+    vi, bi, mi, ri = sep_inst.separate_windows_44k_to_48k(
+        mix_inst, win_samples_48k=12 * TARGET_SR, max_windows=6, max_candidates=8, fast_vocal_prescreen=True
+    )
+    assert ri == -1.0
+    assert vi.shape == (0, 2, 12 * TARGET_SR) and bi.shape == (0, 2, 12 * TARGET_SR) and mi.shape == (0, 2, 12 * TARGET_SR)
+    assert m_inst.batch_sizes == [2], f"Expected single 2-window prescreen batch, got {m_inst.batch_sizes}"
+
+    # 2. Mixed singing + instrumental-solo 180s song: bit-exact OLA & resampling vs full-song separation
+    sep_full, m_full = _make_sep()
+    voc_full, bgm_full, mix_full, _ratio_full = sep_full.separate_44k_to_48k(mix_song, fast_vocal_prescreen=False)
+
+    sep_seg, m_seg = _make_sep()
+    v_b, b_b, m_b, ratio_seg = sep_seg.separate_windows_44k_to_48k(
+        mix_song, win_samples_48k=12 * TARGET_SR, max_windows=6, max_candidates=8, fast_vocal_prescreen=True
+    )
+    assert ratio_seg >= 0.5, f"Unexpected low active_ratio={ratio_seg}"
+    assert 4 <= int(v_b.shape[0]) <= 6, f"Expected 4..6 kept windows, got {v_b.shape[0]}"
+    assert m_seg.batch_sizes[0] == 2 and len(m_seg.batch_sizes) == 2, (
+        f"Expected [2, <=30] prescreen + 1 single GPU batch, got {m_seg.batch_sizes}"
+    )
+    assert sum(m_seg.batch_sizes) <= 32 < sum(m_full.batch_sizes), (
+        f"Segmented window count {sum(m_seg.batch_sizes)} did not save compute vs full {sum(m_full.batch_sizes)}"
+    )
+    assert len(sep_seg._last_selected_starts_48k) == int(v_b.shape[0])
+
+    win_48k = 12 * TARGET_SR
+    min_rms = 10.0 ** (-38.0 / 20.0)
+    for wi, st_48k in enumerate(sep_seg._last_selected_starts_48k):
+        v_rms = float((0.5 * (v_b[wi, 0] + v_b[wi, 1])).square().mean().sqrt().item())
+        assert v_rms >= min_rms, f"Window {wi} at {st_48k / TARGET_SR:.1f}s has silent vocal rms={v_rms}"
+        assert torch.allclose(v_b[wi] + b_b[wi], m_b[wi], atol=1e-6)
+        v_err = float((v_b[wi] - voc_full[:, st_48k : st_48k + win_48k]).abs().max().item())
+        b_err = float((b_b[wi] - bgm_full[:, st_48k : st_48k + win_48k]).abs().max().item())
+        m_err = float((m_b[wi] - mix_full[:, st_48k : st_48k + win_48k]).abs().max().item())
+        assert v_err <= 2e-5 and b_err <= 2e-5 and m_err <= 2e-5, (
+            f"Bit-exact OLA/resample mismatch at st={st_48k / TARGET_SR:.1f}s: v_err={v_err:.2e}, b_err={b_err:.2e}, m_err={m_err:.2e}"
+        )
+
+
 def test_v3_phase2_gpu_varispeed_and_shared_cache() -> None:
     from voxglue.corpus_v3 import VoxGlueV3ShardDataset, _float_to_i16
     from voxglue.degradation import _windowed_sinc_resample_1d, apply_covariant_varispeed_batch
@@ -1507,6 +1636,8 @@ if __name__ == "__main__":
     print("[PASS] test_v3_shard_dataset_and_yaml_configs")
     test_roformer_two_window_prescreen_reuse_and_early_reject()
     print("[PASS] test_roformer_two_window_prescreen_reuse_and_early_reject")
+    test_roformer_segmented_windows_bit_exact_ola_equivalence()
+    print("[PASS] test_roformer_segmented_windows_bit_exact_ola_equivalence")
     test_v3_phase2_gpu_varispeed_and_shared_cache()
     print("[PASS] test_v3_phase2_gpu_varispeed_and_shared_cache")
     test_v3_1_zero_mean_rider_mid_mask_and_spatial_gate()

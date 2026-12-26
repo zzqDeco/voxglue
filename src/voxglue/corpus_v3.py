@@ -194,6 +194,69 @@ def select_diverse_active_windows(
     return [min(max_start, p * sr) for p in sorted(picked)]
 
 
+def _pack_window_batch_with_dfnet3(
+    track_uid: str,
+    v_b: torch.Tensor,
+    b_b: torch.Tensor,
+    m_b: torch.Tensor,
+    *,
+    is_true_stem: bool,
+    dfnet3: DFNet3Enhancer,
+    source_tier: str | None = None,
+    raw_dry_b: torch.Tensor | None = None,
+    keep_stereo_vocal: bool = True,
+) -> list[dict[str, Any]]:
+    """Runs batched GPU DFNet3 capture/enhancement on pre-sliced `(W, 2, N)` windows and packs int16 dicts."""
+    n_wins = int(v_b.shape[0])
+    if n_wins <= 0:
+        return []
+    dev = dfnet3.device
+    v_b = v_b.to(dev, dtype=torch.float32, non_blocking=True)
+    b_b = b_b.to(dev, dtype=torch.float32, non_blocking=True)
+    m_b = m_b.to(dev, dtype=torch.float32, non_blocking=True)
+    v_mono_b = 0.5 * (v_b[:, 0] + v_b[:, 1])
+    b_mono_b = 0.5 * (b_b[:, 0] + b_b[:, 1])
+    if raw_dry_b is not None:
+        raw_dry_b = raw_dry_b.to(dev, dtype=torch.float32, non_blocking=True)
+        df3_in_b = raw_dry_b
+    else:
+        df3_in_b = v_mono_b
+
+    seeds = [
+        int(hashlib.sha256(f"df3v3:{track_uid}:{wi}".encode("utf-8")).hexdigest()[:8], 16)
+        for wi in range(n_wins)
+    ]
+    captured_b = simulate_pre_dfnet3_capture_batch(
+        df3_in_b, b_mono_b, DF3_SAMPLE_RATE, seeds=seeds, device=dev
+    )
+    cleaned_b = dfnet3.enhance_batch(captured_b)
+
+    # Quantize to int16 on GPU and perform one compact D2H transfer
+    m_i16_cpu = _float_to_i16(m_b).cpu()
+    b_i16_cpu = _float_to_i16(b_b).cpu()
+    save_stereo = bool(is_true_stem or keep_stereo_vocal)
+    vc_i16_cpu = _float_to_i16(v_b if save_stereo else v_mono_b.unsqueeze(1)).cpu()
+    vd_i16_cpu = _float_to_i16(cleaned_b).cpu()
+    rd_i16_cpu = _float_to_i16(raw_dry_b).cpu() if raw_dry_b is not None else None
+
+    eff_tier = source_tier or ("true_stem" if is_true_stem else ("pseudo_stereo" if save_stereo else "pseudo_mono"))
+    windows: list[dict[str, Any]] = []
+    for wi in range(n_wins):
+        entry: dict[str, Any] = {
+            "track_uid": track_uid,
+            "is_true_stem": 1 if is_true_stem else 0,
+            "source_tier": eff_tier,
+            "mix_i16": m_i16_cpu[wi].contiguous(),
+            "bgm_i16": b_i16_cpu[wi].contiguous(),
+            "voc_clean_i16": vc_i16_cpu[wi].contiguous(),
+            "voc_df3_i16": vd_i16_cpu[wi].contiguous(),
+        }
+        if rd_i16_cpu is not None:
+            entry["voc_raw_dry_i16"] = rd_i16_cpu[wi].contiguous()
+        windows.append(entry)
+    return windows
+
+
 def extract_song_windows_with_dfnet3(
     track_uid: str,
     voc_48k: torch.Tensor,
@@ -232,51 +295,24 @@ def extract_song_windows_with_dfnet3(
     m_b = torch.stack([mix_48k[:, st : st + win_samples] for st in starts], dim=0).to(
         dev, dtype=torch.float32, non_blocking=True
     )
-
-    v_mono_b = 0.5 * (v_b[:, 0] + v_b[:, 1])
-    b_mono_b = 0.5 * (b_b[:, 0] + b_b[:, 1])
-    if raw_dry_48k is not None:
-        raw_dry_b = torch.stack([raw_dry_48k[st : st + win_samples] for st in starts], dim=0).to(
+    raw_dry_b = (
+        torch.stack([raw_dry_48k[st : st + win_samples] for st in starts], dim=0).to(
             dev, dtype=torch.float32, non_blocking=True
         )
-        df3_in_b = raw_dry_b
-    else:
-        raw_dry_b = None
-        df3_in_b = v_mono_b
-
-    seeds = [
-        int(hashlib.sha256(f"df3v3:{track_uid}:{wi}".encode("utf-8")).hexdigest()[:8], 16)
-        for wi in range(len(starts))
-    ]
-    captured_b = simulate_pre_dfnet3_capture_batch(
-        df3_in_b, b_mono_b, DF3_SAMPLE_RATE, seeds=seeds, device=dev
+        if raw_dry_48k is not None
+        else None
     )
-    cleaned_b = dfnet3.enhance_batch(captured_b)
-
-    # Quantize to int16 on GPU and perform one compact D2H transfer
-    m_i16_cpu = _float_to_i16(m_b).cpu()
-    b_i16_cpu = _float_to_i16(b_b).cpu()
-    save_stereo = bool(is_true_stem or keep_stereo_vocal)
-    vc_i16_cpu = _float_to_i16(v_b if save_stereo else v_mono_b.unsqueeze(1)).cpu()
-    vd_i16_cpu = _float_to_i16(cleaned_b).cpu()
-    rd_i16_cpu = _float_to_i16(raw_dry_b).cpu() if raw_dry_b is not None else None
-
-    eff_tier = source_tier or ("true_stem" if is_true_stem else ("pseudo_stereo" if save_stereo else "pseudo_mono"))
-    windows: list[dict[str, Any]] = []
-    for wi in range(len(starts)):
-        entry: dict[str, Any] = {
-            "track_uid": track_uid,
-            "is_true_stem": 1 if is_true_stem else 0,
-            "source_tier": eff_tier,
-            "mix_i16": m_i16_cpu[wi].contiguous(),
-            "bgm_i16": b_i16_cpu[wi].contiguous(),
-            "voc_clean_i16": vc_i16_cpu[wi].contiguous(),
-            "voc_df3_i16": vd_i16_cpu[wi].contiguous(),
-        }
-        if rd_i16_cpu is not None:
-            entry["voc_raw_dry_i16"] = rd_i16_cpu[wi].contiguous()
-        windows.append(entry)
-    return windows
+    return _pack_window_batch_with_dfnet3(
+        track_uid,
+        v_b,
+        b_b,
+        m_b,
+        is_true_stem=is_true_stem,
+        dfnet3=dfnet3,
+        source_tier=source_tier,
+        raw_dry_b=raw_dry_b,
+        keep_stereo_vocal=keep_stereo_vocal,
+    )
 
 
 @dataclass
@@ -519,8 +555,10 @@ def _produce_jamendo(
     max_tracks: int,
     stop_event: threading.Event,
     out_q: queue.Queue[_QueueItem | None],
+    *,
+    jamendo_start_chunk: int | None = None,
 ) -> None:
-    """Path 2A: Streams `rkstgr/mtg-jamendo` `0..199.tar` chunks with 4-thread parallel ffmpeg decode."""
+    """Path 2A: Streams `rkstgr/mtg-jamendo` `0..199.tar` chunks with 1-tar prefetch & 8-thread ffmpeg decode."""
     if max_tracks <= 0 or stop_event.is_set():
         return
     try:
@@ -529,63 +567,106 @@ def _produce_jamendo(
         tmp_dir.mkdir(parents=True, exist_ok=True)
         # Skip already-exhausted initial tars when incrementally expanding an existing corpus
         seen_jamendo = sum(1 for u in done_uids if u.startswith("jamendo/"))
-        start_chunk = min(180, max(0, seen_jamendo // 68))
-        chunk_order = list(range(start_chunk, 200)) + list(range(0, start_chunk))
-        if start_chunk > 0:
+        if jamendo_start_chunk is not None and 0 <= int(jamendo_start_chunk) < 200:
+            start_chunk = int(jamendo_start_chunk)
             print(
-                f"[voxglue.corpus] Jamendo incremental resume: {seen_jamendo} seen -> starting at tar {start_chunk}/199",
+                f"[voxglue.corpus] Jamendo explicit resume: starting at tar {start_chunk}/199",
                 flush=True,
             )
+        else:
+            start_chunk = min(180, max(0, seen_jamendo // 68))
+            if start_chunk > 0:
+                print(
+                    f"[voxglue.corpus] Jamendo incremental resume: {seen_jamendo} seen -> starting at tar {start_chunk}/199",
+                    flush=True,
+                )
+        chunk_order = list(range(start_chunk, 200)) + list(range(0, start_chunk))
+
+        def _dl_chunk(cnr_i: int) -> Path:
+            p = tmp_dir / f"{cnr_i}.tar"
+            return _download_file(JAMENDO_TAR_URL_TMPL.format(chunk_nr=cnr_i), p, f"Jamendo chunk {cnr_i}/199")
 
         yielded = 0
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as decode_pool:
-            for cnr in chunk_order:
-                if stop_event.is_set() or yielded >= max_tracks:
-                    break
-                tar_path = tmp_dir / f"{cnr}.tar"
-                try:
-                    _download_file(JAMENDO_TAR_URL_TMPL.format(chunk_nr=cnr), tar_path, f"Jamendo chunk {cnr}/199")
-                    if stop_event.is_set():
+        next_fut: concurrent.futures.Future[Path] | None = None
+        next_cnr: int | None = None
+        with (
+            concurrent.futures.ThreadPoolExecutor(max_workers=1) as prefetch_pool,
+            concurrent.futures.ThreadPoolExecutor(max_workers=8) as decode_pool,
+        ):
+            try:
+                if chunk_order and not stop_event.is_set():
+                    next_cnr = chunk_order[0]
+                    next_fut = prefetch_pool.submit(_dl_chunk, next_cnr)
+                for idx, cnr in enumerate(chunk_order):
+                    if stop_event.is_set() or yielded >= max_tracks:
                         break
-                    raw_items: list[tuple[str, bytes]] = []
-                    with tarfile.open(tar_path, "r") as tf:
-                        for member in tf:
-                            if stop_event.is_set() or (yielded + len(raw_items)) >= max_tracks:
-                                break
-                            if not member.isfile():
-                                continue
-                            stem_id = Path(member.name).stem
-                            if stem_id not in want_ids or f"jamendo/{stem_id}" in done_uids:
-                                continue
-                            fobj = tf.extractfile(member)
-                            if fobj is None:
-                                continue
-                            raw_items.append((stem_id, fobj.read()))
+                    cur_fut = next_fut
+                    next_fut = None
+                    next_cnr = None
+                    tar_path = tmp_dir / f"{cnr}.tar"
+                    try:
+                        assert cur_fut is not None
+                        tar_path = cur_fut.result()
+                        if stop_event.is_set():
+                            break
+                        # Prefetch the next tar chunk in the background while extracting/decoding/queuing this chunk
+                        if idx + 1 < len(chunk_order) and not stop_event.is_set() and yielded < max_tracks:
+                            next_cnr = chunk_order[idx + 1]
+                            next_fut = prefetch_pool.submit(_dl_chunk, next_cnr)
 
-                    matched_in_tar = 0
-                    if raw_items and not stop_event.is_set():
-                        futs = [
-                            (stem_id, decode_pool.submit(_decode_bytes_with_ffmpeg, raw, ROFORMER_SR))
-                            for stem_id, raw in raw_items
-                        ]
-                        for stem_id, fut in futs:
-                            if stop_event.is_set() or yielded >= max_tracks:
-                                break
-                            mix_44k = fut.result()
-                            if mix_44k is None:
-                                continue
-                            out_q.put(_QueueItem(kind="pseudo_44k", track_uid=f"jamendo/{stem_id}", mix_44k=mix_44k))
-                            yielded += 1
-                            matched_in_tar += 1
-                    print(
-                        f"[voxglue.corpus] Jamendo tar {cnr}/199 yielded {matched_in_tar} candidates "
-                        f"(total_yielded={yielded}/{max_tracks})",
-                        flush=True,
-                    )
-                except Exception as chunk_err:
-                    print(f"[voxglue.corpus] WARNING: Jamendo chunk {cnr} failed: {chunk_err}", flush=True)
-                finally:
-                    tar_path.unlink(missing_ok=True)
+                        raw_items: list[tuple[str, bytes]] = []
+                        try:
+                            with tarfile.open(tar_path, "r") as tf:
+                                for member in tf:
+                                    if stop_event.is_set() or (yielded + len(raw_items)) >= max_tracks:
+                                        break
+                                    if not member.isfile():
+                                        continue
+                                    stem_id = Path(member.name).stem
+                                    if stem_id not in want_ids or f"jamendo/{stem_id}" in done_uids:
+                                        continue
+                                    fobj = tf.extractfile(member)
+                                    if fobj is None:
+                                        continue
+                                    raw_items.append((stem_id, fobj.read()))
+                        finally:
+                            tar_path.unlink(missing_ok=True)
+
+                        matched_in_tar = 0
+                        if raw_items and not stop_event.is_set():
+                            futs = [
+                                (stem_id, decode_pool.submit(_decode_bytes_with_ffmpeg, raw, ROFORMER_SR))
+                                for stem_id, raw in raw_items
+                            ]
+                            for stem_id, fut in futs:
+                                if stop_event.is_set() or yielded >= max_tracks:
+                                    break
+                                mix_44k = fut.result()
+                                if mix_44k is None:
+                                    continue
+                                out_q.put(_QueueItem(kind="pseudo_44k", track_uid=f"jamendo/{stem_id}", mix_44k=mix_44k))
+                                yielded += 1
+                                matched_in_tar += 1
+                        print(
+                            f"[voxglue.corpus] Jamendo tar {cnr}/199 yielded {matched_in_tar} candidates "
+                            f"(total_yielded={yielded}/{max_tracks})",
+                            flush=True,
+                        )
+                    except Exception as chunk_err:
+                        print(f"[voxglue.corpus] WARNING: Jamendo chunk {cnr} failed: {chunk_err}", flush=True)
+                        tar_path.unlink(missing_ok=True)
+                        if next_fut is None and idx + 1 < len(chunk_order) and not stop_event.is_set() and yielded < max_tracks:
+                            next_cnr = chunk_order[idx + 1]
+                            next_fut = prefetch_pool.submit(_dl_chunk, next_cnr)
+            finally:
+                if next_fut is not None:
+                    try:
+                        p_left = next_fut.result()
+                        p_left.unlink(missing_ok=True)
+                    except Exception:
+                        if next_cnr is not None:
+                            (tmp_dir / f"{next_cnr}.tar").unlink(missing_ok=True)
+                            (tmp_dir / f"{next_cnr}.tar.part").unlink(missing_ok=True)
         print(
             f"[voxglue.corpus] Path-2A MTG-Jamendo producer complete "
             f"(yielded={yielded}, stopped_early={stop_event.is_set()})",
@@ -1035,6 +1116,7 @@ def build_open_corpus_v3(
     max_fma_candidates: int = 600,
     target_pseudo_accepted: int = 3050,
     songs_per_shard: int = 32,
+    jamendo_start_chunk: int | None = None,
     device: str = "cuda",
 ) -> Path:
     """Runs multi-threaded zero-approval downloads in parallel with GPU RoFormer + StudioFX + DFNet3."""
@@ -1097,7 +1179,7 @@ def build_open_corpus_v3(
     if max_jamendo_tracks > 0 or max_fma_candidates > 0:
         roformer = RoFormerVocalSeparator(cache_dir=cache_dir, device=device, window_batch_size=None)
 
-    q: queue.Queue[_QueueItem | None] = queue.Queue(maxsize=24)
+    q: queue.Queue[_QueueItem | None] = queue.Queue(maxsize=48)
     stop_pseudo_event = threading.Event()
     graceful_stop_event = threading.Event()
     if state["pseudo_train_songs"] >= target_pseudo_accepted:
@@ -1135,6 +1217,7 @@ def build_open_corpus_v3(
         threading.Thread(
             target=_produce_jamendo,
             args=(local_work_dir, done_uids, max_jamendo_tracks, stop_pseudo_event, q),
+            kwargs={"jamendo_start_chunk": jamendo_start_chunk},
             daemon=True,
         ),
         threading.Thread(
@@ -1264,29 +1347,32 @@ def build_open_corpus_v3(
                     stop_pseudo_event.set()
                     continue
                 assert roformer is not None and item.mix_44k is not None
-                voc_48k, bgm_48k, mix_48k, active_ratio = roformer.separate_44k_to_48k(
-                    item.mix_44k, return_on_device=True, fast_vocal_prescreen=True
+                v_b, b_b, m_b, active_ratio = roformer.separate_windows_44k_to_48k(
+                    item.mix_44k,
+                    win_samples_48k=WINDOW_SAMPLES_TRAIN,
+                    max_windows=6,
+                    max_candidates=8,
+                    return_on_device=True,
+                    fast_vocal_prescreen=True,
                 )
-                if active_ratio < 0.25:
+                if active_ratio < 0.25 or int(v_b.shape[0]) == 0:
                     if active_ratio < 0.0:
                         prescreen_rejected += 1
-                    del voc_48k, bgm_48k, mix_48k
+                    del v_b, b_b, m_b
                     state["rejected_uids"].append(item.track_uid)
                     done_uids.add(item.track_uid)
                     continue
-                wins = extract_song_windows_with_dfnet3(
+                wins = _pack_window_batch_with_dfnet3(
                     item.track_uid,
-                    voc_48k,
-                    bgm_48k,
-                    mix_48k,
+                    v_b,
+                    b_b,
+                    m_b,
                     is_true_stem=False,
                     dfnet3=dfnet3,
-                    win_samples=WINDOW_SAMPLES_TRAIN,
-                    max_windows=6,
                     source_tier="pseudo_stereo",
                     keep_stereo_vocal=True,
                 )
-                del voc_48k, bgm_48k, mix_48k
+                del v_b, b_b, m_b
                 if not wins:
                     state["rejected_uids"].append(item.track_uid)
                     done_uids.add(item.track_uid)
