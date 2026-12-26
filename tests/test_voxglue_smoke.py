@@ -1615,6 +1615,83 @@ def test_v4_1_pre_anchor_dynamics_skip_contour_and_ste_cut() -> None:
             assert res.returncode == 0, f"Singee manifest check failed: {res.stdout}\n{res.stderr}"
 
 
+def test_stratified_shard_block_sampler_zero_thrash() -> None:
+    from voxglue.corpus_v3 import VoxGlueV3ShardDataset, _StratifiedShardBlockSampler, _float_to_i16
+
+    # 10 synthetic shards across all 4 tiers with max_cached_shards=5 (< 10)
+    specs = [
+        ("true_stem", 1, 2),
+        ("true_stem", 1, 2),
+        ("studio_fx", 0, 2),
+        ("studio_fx", 0, 2),
+        ("pseudo_stereo", 0, 2),
+        ("pseudo_stereo", 0, 2),
+        ("pseudo_stereo", 0, 2),
+        ("pseudo_mono", 0, 1),
+        ("pseudo_mono", 0, 1),
+        ("pseudo_mono", 0, 1),
+    ]
+    n_s = 2048
+    with tempfile.TemporaryDirectory(prefix="voxglue-block-sampler-") as tmp:
+        paths: list[Path] = []
+        for si, (tier, is_t, voc_ch) in enumerate(specs):
+            wins = []
+            for wi in range(4):
+                v = torch.randn(voc_ch, n_s) * 0.1
+                b = torch.randn(2, n_s) * 0.1
+                m = (v.expand(2, -1) if voc_ch == 1 else v) + b
+                w = {
+                    "track_uid": f"{tier}/s{si}_w{wi}",
+                    "is_true_stem": is_t,
+                    "source_tier": tier,
+                    "mix_i16": _float_to_i16(m),
+                    "bgm_i16": _float_to_i16(b),
+                    "voc_clean_i16": _float_to_i16(v),
+                    "voc_df3_i16": _float_to_i16(v.mean(dim=0)),
+                }
+                wins.append(w)
+            sp = Path(tmp) / f"shard_{si:04d}.pt"
+            torch.save({"windows": wins, "shard_idx": si}, sp)
+            paths.append(sp)
+
+        ds = VoxGlueV3ShardDataset(
+            paths,
+            vocal_profile="general",
+            target_samples=1024,
+            max_cached_shards=5,
+            defer_varispeed_to_device=True,
+        )
+        assert ds.tier_counts() == {"true_stem": 8, "studio_fx": 8, "pseudo_stereo": 12, "pseudo_mono": 12}
+
+        sampler = ds.build_weighted_sampler(num_samples=240)
+        assert isinstance(sampler, _StratifiedShardBlockSampler)
+
+        # Count cache misses across a full 240-sample epoch
+        misses = 0
+        orig_get = ds._get_shard
+
+        def _counting_get(shard_i: int):
+            nonlocal misses
+            if shard_i not in ds._cache:
+                misses += 1
+            return orig_get(shard_i)
+
+        ds._get_shard = _counting_get  # type: ignore[method-assign]
+        drawn = list(sampler)
+        assert len(drawn) == 240
+        for idx in drawn:
+            _ = ds[idx]
+
+        # Every shard should load at most once per epoch (<= 10 misses vs ~120 under naive global random order)
+        assert misses <= 10, f"Stratified block sampler thrashed cache: misses={misses} (expected <= 10)"
+
+        # Verify all 4 tiers appear in both the first half and second half of the epoch
+        half1_tiers = {ds.index[i][3] for i in drawn[:120]}
+        half2_tiers = {ds.index[i][3] for i in drawn[120:]}
+        assert half1_tiers == {0, 1, 2, 3}, f"First half missing tiers: {half1_tiers}"
+        assert half2_tiers == {0, 1, 2, 3}, f"Second half missing tiers: {half2_tiers}"
+
+
 if __name__ == "__main__":
     test_feature_extractor_shapes_and_ref_mask()
     print("[PASS] test_feature_extractor_shapes_and_ref_mask")
@@ -1650,6 +1727,8 @@ if __name__ == "__main__":
     print("[PASS] test_corpus_v4_zero_approval_expansion_and_dedup")
     test_v4_1_pre_anchor_dynamics_skip_contour_and_ste_cut()
     print("[PASS] test_v4_1_pre_anchor_dynamics_skip_contour_and_ste_cut")
+    test_stratified_shard_block_sampler_zero_thrash()
+    print("[PASS] test_stratified_shard_block_sampler_zero_thrash")
     test_onnx_export_and_manifest_schema()
     print("[PASS] test_onnx_export_and_manifest_schema")
     print("ALL VOXGLUE SMOKE TESTS PASSED")

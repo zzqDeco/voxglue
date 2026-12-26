@@ -10,6 +10,7 @@ import csv
 import hashlib
 import io
 import json
+import math
 import os
 import queue
 import random
@@ -30,7 +31,7 @@ from typing import Any
 import numpy as np
 import soundfile as sf
 import torch
-from torch.utils.data import Dataset, WeightedRandomSampler
+from torch.utils.data import Dataset, Sampler, WeightedRandomSampler
 
 from voxglue.degradation import apply_covariant_varispeed
 from voxglue.dfnet3_enhancer import (
@@ -1561,6 +1562,74 @@ def build_open_corpus_v3(
     return corpus_drive_dir
 
 
+class _StratifiedShardBlockSampler(Sampler[int]):
+    """Tier-stratified shard-block weighted sampler eliminating LRU shard thrashing on large corpora."""
+
+    def __init__(
+        self,
+        weights: list[float],
+        index: list[tuple[int, int, int, int]],
+        shard_tiers: list[int],
+        num_shards: int,
+        max_cached_shards: int,
+        total_draws: int,
+        lru_ref: list[int],
+    ) -> None:
+        self.weights_t = torch.tensor(weights, dtype=torch.float64)
+        self.index = index
+        self.shard_tiers = shard_tiers
+        self.num_shards = num_shards
+        self.max_cached_shards = max(4, int(max_cached_shards))
+        self.total_draws = int(total_draws)
+        self.lru_ref = lru_ref
+
+    def __len__(self) -> int:
+        return self.total_draws
+
+    def __iter__(self):
+        raw = torch.multinomial(self.weights_t, num_samples=self.total_draws, replacement=True).tolist()
+        block_cap = max(4, self.max_cached_shards - 2)
+        num_blocks = max(1, math.ceil(self.num_shards / block_cap))
+        if num_blocks <= 1:
+            yield from raw
+            return
+
+        resident_set = set(self.lru_ref)
+        ordered_shards: list[int] = []
+        for tier_val in (2, 1, 3, 0):
+            res_s = [si for si in range(self.num_shards) if self.shard_tiers[si] == tier_val and si in resident_set]
+            non_s = [si for si in range(self.num_shards) if self.shard_tiers[si] == tier_val and si not in resident_set]
+            if len(res_s) > 1:
+                res_s = [res_s[i] for i in torch.randperm(len(res_s)).tolist()]
+            if len(non_s) > 1:
+                non_s = [non_s[i] for i in torch.randperm(len(non_s)).tolist()]
+            ordered_shards.extend(res_s)
+            ordered_shards.extend(non_s)
+
+        block_counts = [0] * num_blocks
+        shard_to_block = [0] * self.num_shards
+        cursor = 0
+        for si in ordered_shards:
+            for _ in range(num_blocks):
+                if block_counts[cursor] < block_cap:
+                    break
+                cursor = (cursor + 1) % num_blocks
+            shard_to_block[si] = cursor
+            block_counts[cursor] += 1
+            cursor = (cursor + 1) % num_blocks
+
+        buckets: list[list[int]] = [[] for _ in range(num_blocks)]
+        for idx in raw:
+            buckets[shard_to_block[self.index[idx][0]]].append(idx)
+
+        for bucket in buckets:
+            if not bucket:
+                continue
+            perm = torch.randperm(len(bucket)).tolist()
+            for pi in perm:
+                yield bucket[pi]
+
+
 class VoxGlueV3ShardDataset(Dataset[dict[str, torch.Tensor]]):
     """Memory-efficient shard dataset supporting `general` & `dfnet3`, true/pseudo filtering & covariant varispeed."""
 
@@ -1592,6 +1661,7 @@ class VoxGlueV3ShardDataset(Dataset[dict[str, torch.Tensor]]):
             self.shard_paths = parent_dataset.shard_paths
             self._cache = parent_dataset._cache
             self._lru = parent_dataset._lru
+            self._shard_tiers = parent_dataset._shard_tiers
             self.index = [
                 (si, wi, is_true, tier_code)
                 for (si, wi, is_true, tier_code) in parent_dataset.index
@@ -1605,6 +1675,7 @@ class VoxGlueV3ShardDataset(Dataset[dict[str, torch.Tensor]]):
         self.index: list[tuple[int, int, int, int]] = []
         self._cache: dict[int, list[dict[str, Any]]] = {}
         self._lru: list[int] = []
+        self._shard_tiers: list[int] = [0] * len(self.shard_paths)
 
         def _classify_window(w: dict[str, Any]) -> tuple[int, int]:
             is_true = int(w.get("is_true_stem", 1))
@@ -1617,6 +1688,16 @@ class VoxGlueV3ShardDataset(Dataset[dict[str, torch.Tensor]]):
             if stier == "pseudo_stereo" or (vc is not None and vc.shape[0] == 2):
                 return 0, 3
             return 0, 0
+
+        def _dominant_shard_tier(meta: list[tuple[int, int]]) -> int:
+            tiers = {tc for _, tc in meta}
+            if 2 in tiers:
+                return 2
+            if 1 in tiers:
+                return 1
+            if 3 in tiers:
+                return 3
+            return 0
 
         if len(self.shard_paths) >= 4 and self.max_cached_shards >= len(self.shard_paths):
             def _load_shard(args: tuple[int, Path]) -> tuple[int, list[dict[str, Any]]]:
@@ -1631,23 +1712,51 @@ class VoxGlueV3ShardDataset(Dataset[dict[str, torch.Tensor]]):
                     loaded[si] = wins
             for si in range(len(self.shard_paths)):
                 wins = loaded[si]
-                for wi, w in enumerate(wins):
-                    is_true, tc = _classify_window(w)
+                meta = [_classify_window(w) for w in wins]
+                self._shard_tiers[si] = _dominant_shard_tier(meta)
+                for wi, (is_true, tc) in enumerate(meta):
                     if true_stem_only and is_true == 0:
                         continue
                     self.index.append((si, wi, is_true, tc))
                 self._cache[si] = wins
                 self._lru.append(si)
+        elif len(self.shard_paths) >= 4:
+            # Bounded 4-worker parallel metadata scan: caches first max_cached_shards, drops the rest immediately
+            def _scan_shard(args: tuple[int, Path, bool]) -> tuple[int, list[dict[str, Any]] | None, list[tuple[int, int]]]:
+                si, sp, keep = args
+                payload = torch.load(sp, map_location="cpu", weights_only=False)
+                wins = payload["windows"]
+                meta = [_classify_window(w) for w in wins]
+                if keep:
+                    return si, wins, meta
+                del payload, wins
+                return si, None, meta
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                for batch_start in range(0, len(self.shard_paths), 4):
+                    batch_args = [
+                        (si, self.shard_paths[si], si < self.max_cached_shards)
+                        for si in range(batch_start, min(len(self.shard_paths), batch_start + 4))
+                    ]
+                    for si, wins_opt, meta in pool.map(_scan_shard, batch_args):
+                        self._shard_tiers[si] = _dominant_shard_tier(meta)
+                        for wi, (is_true, tc) in enumerate(meta):
+                            if true_stem_only and is_true == 0:
+                                continue
+                            self.index.append((si, wi, is_true, tc))
+                        if wins_opt is not None and len(self._cache) < self.max_cached_shards:
+                            self._cache[si] = wins_opt
+                            self._lru.append(si)
         else:
             for si, sp in enumerate(self.shard_paths):
                 payload = torch.load(sp, map_location="cpu", weights_only=False)
                 wins = payload["windows"]
-                for wi, w in enumerate(wins):
-                    is_true, tc = _classify_window(w)
+                meta = [_classify_window(w) for w in wins]
+                self._shard_tiers[si] = _dominant_shard_tier(meta)
+                for wi, (is_true, tc) in enumerate(meta):
                     if true_stem_only and is_true == 0:
                         continue
                     self.index.append((si, wi, is_true, tc))
-                # Keep small/initial shards resident up to max_cached_shards
                 if len(self._cache) < self.max_cached_shards:
                     self._cache[si] = wins
                     self._lru.append(si)
@@ -1668,7 +1777,7 @@ class VoxGlueV3ShardDataset(Dataset[dict[str, torch.Tensor]]):
         true_stem_ratio: float = 0.35,
         num_samples: int | None = None,
         studio_fx_ratio: float = 0.22,
-    ) -> WeightedRandomSampler:
+    ) -> Sampler[int]:
         """Creates a balanced sampler across `true_stem`, `studio_fx`, and stereo/mono `pseudo` windows."""
         n_true = sum(1 for _, _, _, tc in self.index if tc == 2)
         n_fx = sum(1 for _, _, _, tc in self.index if tc == 1)
@@ -1704,10 +1813,23 @@ class VoxGlueV3ShardDataset(Dataset[dict[str, torch.Tensor]]):
         else:
             weights = [1.0] * len(self.index)
         total_draws = num_samples if num_samples is not None else len(self.index)
+        if self.max_cached_shards < len(self.shard_paths) and len(self.shard_paths) > 4:
+            return _StratifiedShardBlockSampler(
+                weights=weights,
+                index=self.index,
+                shard_tiers=self._shard_tiers,
+                num_shards=len(self.shard_paths),
+                max_cached_shards=self.max_cached_shards,
+                total_draws=total_draws,
+                lru_ref=self._lru,
+            )
         return WeightedRandomSampler(weights, num_samples=total_draws, replacement=True)
 
     def _get_shard(self, shard_i: int) -> list[dict[str, Any]]:
         if shard_i in self._cache:
+            if shard_i in self._lru:
+                self._lru.remove(shard_i)
+            self._lru.append(shard_i)
             return self._cache[shard_i]
         if len(self._lru) >= self.max_cached_shards:
             evict = self._lru.pop(0)
