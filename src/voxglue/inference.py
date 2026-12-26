@@ -75,6 +75,18 @@ def render_full_track(
     v_full = v_full[:n_total]
     b_full = b_full[:, :n_total]
 
+    if cfg.audio.pre_anchor_vocal_lufs:
+        from voxglue.benchmark import apply_vocal_pre_anchor
+
+        # Single song-wide blind scalar pre-anchor: exact level invariance while preserving
+        # 100% of natural intra-song verse-to-chorus macro dynamic contrast!
+        v_full, _ = apply_vocal_pre_anchor(
+            v_full,
+            b_full,
+            sample_rate_hz=cfg.audio.sample_rate_hz,
+            target_db=cfg.audio.pre_anchor_target_db,
+        )
+
     win_s = cfg.audio.window_samples
     ov_s = cfg.audio.overlap_frames * cfg.audio.hop_length
     hop_s = max(1, win_s - ov_s)

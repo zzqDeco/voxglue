@@ -30,6 +30,7 @@ class DryVocalDegrader(nn.Module):
         hop_length: int = 512,
         profile: str = "general",
         offset_span_db: float | None = None,
+        phrase_step_db: float = 0.0,
     ) -> None:
         super().__init__()
         if profile not in ("general", "dfnet3"):
@@ -39,6 +40,7 @@ class DryVocalDegrader(nn.Module):
         self.hop_length = hop_length
         self.profile = profile
         self.offset_span_db = offset_span_db
+        self.phrase_step_db = float(phrase_step_db)
         freqs = torch.linspace(0.0, float(sample_rate_hz) * 0.5, n_fft // 2 + 1)
         self.register_buffer("freqs", freqs, persistent=False)
         self.register_buffer(
@@ -77,6 +79,28 @@ class DryVocalDegrader(nn.Module):
             0.65 * torch.sin(2.0 * math.pi * freq1 * t + phase1)
             + 0.35 * torch.sin(2.0 * math.pi * freq2 * t + phase2)
         )
+        if self.phrase_step_db > 0.0:
+            # v4.1: piecewise-smooth zero-mean phrase step dynamics (quiet verse <-> loud belt)
+            n_coarse = 200
+            splits = torch.sort(torch.randint(25, 175, (bsz, 3), device=device), dim=-1).values
+            g_idx = torch.arange(n_coarse, device=device).unsqueeze(0)
+            seg_id = (
+                (g_idx >= splits[:, 0:1]).long()
+                + (g_idx >= splits[:, 1:2]).long()
+                + (g_idx >= splits[:, 2:3]).long()
+            )
+            seg_vals = torch.empty((bsz, 4), device=device, dtype=dtype).uniform_(
+                -self.phrase_step_db, self.phrase_step_db
+            )
+            coarse = torch.gather(seg_vals, dim=1, index=seg_id)
+            coarse = coarse - coarse.mean(dim=-1, keepdim=True)
+            coarse_sm = F.avg_pool1d(
+                F.pad(coarse.unsqueeze(1), (2, 2), mode="replicate"), kernel_size=5, stride=1
+            )
+            step_audio = F.interpolate(
+                coarse_sm, size=n_samples, mode="linear", align_corners=True
+            ).squeeze(1)
+            drift_db = drift_db + step_audio
         x = x * torch.pow(10.0, drift_db / 20.0)
 
         # 2. Spectral tilt perturbation (gentler for dfnet3 since pre-DFNet3 capture already applied mic coloration)

@@ -50,6 +50,8 @@ class AudioConfig:
     vocal_eq_pool_factor: int = 20
     use_ref_stream: bool = True
     feature_set: str = "v3"  # "v3" (134-dim) | "v4" (171-dim 2ch M/S + sibilance + anchors)
+    pre_anchor_vocal_lufs: bool = False  # v4.1: blind K-weighted vocal pre-anchoring before extractor/console
+    pre_anchor_target_db: float = -1.5
 
     @property
     def window_samples(self) -> int:
@@ -114,9 +116,11 @@ class ModelConfig:
     rider_max_db: float = 6.0
     vocal_eq_max_db: float = 8.0
     bgm_mid_cut_max_db: float = 4.5
+    vocal_gain_max_db: float = 12.0  # 12.0 for v1..v4; 6.5 residual aesthetic trim for v4.1
     num_global_params: int = 10
     infer_moe_tau: float = 0.0  # 0.0 = legacy hard Top-1; >0 (e.g. 0.12) = soft convex routing
     console_version: int = 1  # 1 = legacy v1..v3 console; 4 = v4 console (zero glue offset + de-esser + Abbey Road reverb + 75% OLA)
+    expert_dynamics_skip: bool = False  # v4.1: LayerNorm-free dynamics skip + STE zero-deadzone BGM carver
 
 
 @dataclass
@@ -127,6 +131,7 @@ class LossWeights:
     loudness: float = 0.4
     smoothness: float = 0.05
     vocal_loudness: float = 0.0
+    vocal_contour_aux: float = 0.0  # v4.1: voiced zero-mean dynamic vocal contour aux loss
     stereo_space_env: float = 0.0
     bgm_cut_aux: float = 0.0
     perceptual_floor_db: float | None = None
@@ -140,6 +145,7 @@ class TrainingConfig:
     bgm_gain_min_db: float | None = None
     covariant_headroom_min_db: float = 0.0
     vocal_offset_span_db: float | None = None
+    phrase_step_aug_db: float = 0.0  # v4.1: piecewise-smooth intra-window phrase step dynamics (±dB)
     bgm_mid_mask_aug_db: float = 0.0
     bgm_mid_mask_prob: float = 0.30
     gate_pseudo_spatial: bool = False
@@ -210,6 +216,9 @@ class VoxGlueConfig:
             "featureSet": self.audio.feature_set,
             "consoleVersion": self.model.console_version,
             "inferMoeTau": self.model.infer_moe_tau,
+            "preAnchorVocalLufs": self.audio.pre_anchor_vocal_lufs,
+            "preAnchorTargetDb": self.audio.pre_anchor_target_db,
+            "expertDynamicsSkip": self.model.expert_dynamics_skip,
             "useRefStream": self.audio.use_ref_stream,
             "numExperts": self.model.num_experts,
             "vocalProfile": self.training.vocal_profile,
@@ -234,7 +243,7 @@ class VoxGlueConfig:
                 "vocalEqDb": [-self.model.vocal_eq_max_db, self.model.vocal_eq_max_db],
                 "bgmMidCutDb": [0.0, self.model.bgm_mid_cut_max_db],
                 "globalParams": [
-                    {"name": "vocal_gain_db", "range": [-12.0, 12.0]},
+                    {"name": "vocal_gain_db", "range": [-self.model.vocal_gain_max_db, self.model.vocal_gain_max_db]},
                     {"name": "bgm_gain_db", "range": [-12.0, 12.0]},
                     {"name": "comp_thresh_db", "range": [-28.0, -10.0]},
                     {"name": "comp_ratio", "range": [1.5, 5.0]},

@@ -421,7 +421,9 @@ class DiffVoxConsole(nn.Module):
         device = vocal_dry_mono.device
         dtype = vocal_dry_mono.dtype
 
-        params = decode_global_params(global_params)
+        params = decode_global_params(
+            global_params, vocal_gain_max_db=self.cfg.model.vocal_gain_max_db
+        )
 
         # 1. 12-band dynamic minimum-phase vocal EQ (zero runtime cepstral FFTs)
         vocal_eq = self._apply_min_phase_band_eq(

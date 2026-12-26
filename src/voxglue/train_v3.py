@@ -17,7 +17,7 @@ import torch
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from voxglue.benchmark import evaluate_validation_anchors, save_preview_wav_bundle
+from voxglue.benchmark import apply_vocal_pre_anchor, evaluate_validation_anchors, save_preview_wav_bundle
 from voxglue.config import VoxGlueConfig
 from voxglue.corpus_v3 import VoxGlueV3ShardDataset
 from voxglue.datasets import available_host_ram_gb
@@ -141,9 +141,9 @@ def run_v3_training(args: argparse.Namespace) -> None:
         use_moe_checkpoint = vram_gb < 45.0
         if args.auto_batch:
             if vram_gb >= 70.0:
-                cfg.training.batch_size = 24
+                cfg.training.batch_size = 36
             elif vram_gb >= 35.0:
-                cfg.training.batch_size = 14
+                cfg.training.batch_size = 16
             elif vram_gb >= 20.0:
                 cfg.training.batch_size = 10
             else:
@@ -218,12 +218,19 @@ def run_v3_training(args: argparse.Namespace) -> None:
         sample_rate_hz=cfg.audio.sample_rate_hz,
         profile=cfg.training.vocal_profile,
         offset_span_db=cfg.training.vocal_offset_span_db,
+        phrase_step_db=cfg.training.phrase_step_aug_db,
     ).to(device)
     val_degrader = DryVocalDegrader(
         sample_rate_hz=cfg.audio.sample_rate_hz,
         profile=cfg.training.vocal_profile,
     ).to(device)
     model = build_voxglue_model(cfg).to(device)
+    if getattr(args, "compile", False) and device.type == "cuda":
+        try:
+            model = torch.compile(model)
+            print("[voxglue.train_v3] torch.compile enabled on model", flush=True)
+        except Exception as exc:
+            print(f"[voxglue.train_v3] WARNING: torch.compile fallback to eager: {exc}", flush=True)
     console = DiffVoxConsole(cfg).to(device)
     criterion = VoxGlueLoss(cfg.training.loss_weights, sample_rate_hz=cfg.audio.sample_rate_hz).to(device)
 
@@ -256,7 +263,7 @@ def run_v3_training(args: argparse.Namespace) -> None:
         for cand in (local_latest, drive_latest):
             if cand.is_file():
                 ckpt = torch.load(cand, map_location=device, weights_only=False)
-                model.load_state_dict(ckpt["model_state_dict"])
+                getattr(model, "_orig_mod", model).load_state_dict(ckpt["model_state_dict"])
                 optimizer.load_state_dict(ckpt["optimizer_state_dict"])
                 start_epoch = int(ckpt.get("epoch", 0)) + 1
                 best_val_loss = float(ckpt.get("best_val_loss", math.inf))
@@ -298,7 +305,10 @@ def run_v3_training(args: argparse.Namespace) -> None:
     exported_best_once = False
     stage2_lr_reset = False
 
-    draws_per_epoch = min(len(stage1_ds), max(1600, int(args.max_draws_per_epoch)))
+    req_draws = int(args.max_draws_per_epoch)
+    if req_draws == 2400 and len(stage1_ds) >= 14_000:
+        req_draws = 4320
+    draws_per_epoch = min(len(stage1_ds), max(1600, req_draws))
     save_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     pending_save_fut: concurrent.futures.Future[None] | None = None
 
@@ -310,7 +320,7 @@ def run_v3_training(args: argparse.Namespace) -> None:
                 best_src = local_best if local_best.is_file() else (save_dir / "best.pt")
                 if best_src.is_file():
                     best_ckpt = torch.load(best_src, map_location="cpu", weights_only=False)
-                    model.load_state_dict(best_ckpt["model_state_dict"])
+                    getattr(model, "_orig_mod", model).load_state_dict(best_ckpt["model_state_dict"])
                     print(
                         f"[voxglue.train_v3] reloaded Stage-1 best checkpoint ({best_src}, "
                         f"val={best_ckpt.get('best_val_loss')}) for Stage-2 polish",
@@ -412,7 +422,16 @@ def run_v3_training(args: argparse.Namespace) -> None:
                     )
                 else:
                     bgm_in, bgm_cut_tgt = bgm_st, None
-                features = extractor.extract(vocal_dry, bgm_in)
+                if cfg.audio.pre_anchor_vocal_lufs:
+                    vocal_in, _ = apply_vocal_pre_anchor(
+                        vocal_dry,
+                        bgm_in,
+                        sample_rate_hz=cfg.audio.sample_rate_hz,
+                        target_db=cfg.audio.pre_anchor_target_db,
+                    )
+                else:
+                    vocal_in = vocal_dry
+                features = extractor.extract(vocal_in, bgm_in)
 
                 optimizer.zero_grad(set_to_none=True)
                 if use_amp and scaler is not None:
@@ -425,7 +444,7 @@ def run_v3_training(args: argparse.Namespace) -> None:
                     g_all = g_all.float()
                     loss, metrics = criterion.forward_moe(
                         console,
-                        vocal_dry,
+                        vocal_in,
                         bgm_in,
                         mix_tgt,
                         v_tgt,
@@ -451,7 +470,7 @@ def run_v3_training(args: argparse.Namespace) -> None:
                     pi, r_all, e_all, c_all, g_all = model.forward_all_experts(features)
                     loss, metrics = criterion.forward_moe(
                         console,
-                        vocal_dry,
+                        vocal_in,
                         bgm_in,
                         mix_tgt,
                         v_tgt,
@@ -513,8 +532,17 @@ def run_v3_training(args: argparse.Namespace) -> None:
                         )
 
                     vocal_dry = val_degrader(v_mono)
-                    features = extractor.extract(vocal_dry, bgm_st)
-                    router_logits, pi, r_all, e_all, c_all, g_all = model._forward_core(features)
+                    if cfg.audio.pre_anchor_vocal_lufs:
+                        vocal_in, _ = apply_vocal_pre_anchor(
+                            vocal_dry,
+                            bgm_st,
+                            sample_rate_hz=cfg.audio.sample_rate_hz,
+                            target_db=cfg.audio.pre_anchor_target_db,
+                        )
+                    else:
+                        vocal_in = vocal_dry
+                    features = extractor.extract(vocal_in, bgm_st)
+                    router_logits, pi, r_all, e_all, c_all, g_all = getattr(model, "_orig_mod", model)._forward_core(features)
                     if cfg.model.infer_moe_tau > 0.0:
                         w_inf = torch.softmax(
                             router_logits / float(cfg.model.infer_moe_tau), dim=-1
@@ -531,7 +559,7 @@ def run_v3_training(args: argparse.Namespace) -> None:
                         c_db = c_all[b_idx, top1]
                         g_p = g_all[b_idx, top1]
                     mix_pred, voc_wet, _ = console(
-                        vocal_dry.float(), bgm_st.float(), r_db.float(), e_db.float(), c_db.float(), g_p.float()
+                        vocal_in.float(), bgm_st.float(), r_db.float(), e_db.float(), c_db.float(), g_p.float()
                     )
                     _, v_metrics = criterion(
                         mix_pred, mix_tgt.float(), voc_wet, v_tgt.float(), r_db.float(), c_db.float(), e_db.float()
@@ -594,7 +622,9 @@ def run_v3_training(args: argparse.Namespace) -> None:
                 pending_save_fut.result()
                 pending_save_fut = None
 
-            cpu_model_state = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+            cpu_model_state = {
+                k: v.detach().cpu() for k, v in getattr(model, "_orig_mod", model).state_dict().items()
+            }
             ckpt_payload = {
                 "epoch": epoch,
                 "best_val_loss": best_val_loss,
@@ -680,6 +710,7 @@ def main() -> None:
     parser.add_argument("--stage2-epochs", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--max-draws-per-epoch", type=int, default=2400)
+    parser.add_argument("--compile", action="store_true")
     args = parser.parse_args()
     run_v3_training(args)
 

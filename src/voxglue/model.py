@@ -267,11 +267,14 @@ class VoxGlueNet(nn.Module):
         return rider_db, vocal_eq_db, bgm_mid_cut_db, global_params
 
 
-def decode_global_params(global_params: torch.Tensor) -> dict[str, torch.Tensor]:
+def decode_global_params(
+    global_params: torch.Tensor, vocal_gain_max_db: float = 12.0
+) -> dict[str, torch.Tensor]:
     """Maps normalized `global_params (B, 10)` in `[0, 1]` to physical DSP parameter ranges."""
     g = global_params.clamp(0.0, 1.0)
+    v_span = float(vocal_gain_max_db)
     return {
-        "vocal_gain_db": -12.0 + 24.0 * g[:, 0],
+        "vocal_gain_db": -v_span + 2.0 * v_span * g[:, 0],
         "bgm_gain_db": -12.0 + 24.0 * g[:, 1],
         "comp_thresh_db": -28.0 + 18.0 * g[:, 2],
         "comp_ratio": 1.5 + 3.5 * g[:, 3],

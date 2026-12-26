@@ -1357,6 +1357,135 @@ def test_corpus_v4_zero_approval_expansion_and_dedup() -> None:
     assert max_sp_grad > 1e-6, f"0.65 stereo pseudo-stem failed to deliver spatial reverb grad: {max_sp_grad}"
 
 
+def test_v4_1_pre_anchor_dynamics_skip_contour_and_ste_cut() -> None:
+    from voxglue.benchmark import infer_voxglue_batch
+    from voxglue.inference import render_full_track
+    from voxglue.losses import vocal_contour_loss
+
+    root = Path(__file__).resolve().parents[1]
+    cfg_gen = VoxGlueConfig.from_yaml(root / "configs" / "voxglue_v4_1_general.yaml")
+    cfg_df3 = VoxGlueConfig.from_yaml(root / "configs" / "voxglue_v4_1_dfnet3.yaml")
+    assert cfg_gen.version == "0.4.1" and cfg_df3.version == "0.4.1"
+    assert cfg_gen.audio.pre_anchor_vocal_lufs is True and cfg_df3.audio.pre_anchor_vocal_lufs is True
+    assert cfg_gen.model.vocal_gain_max_db == 6.5 and cfg_gen.model.expert_dynamics_skip is True
+    assert cfg_gen.training.phrase_step_aug_db == 4.0 and cfg_gen.training.loss_weights.vocal_contour_aux == 0.38
+
+    # 1. Compact v4.1 model: exact ±15 dB (30 dB sweep!) input vocal level invariance (< 1e-4 dB)
+    sr = 48_000
+    cfg_small = VoxGlueConfig.from_dict(cfg_gen.to_dict())
+    cfg_small.audio.window_frames = 50
+    cfg_small.audio.overlap_frames = 10
+    cfg_small.audio.vocal_eq_pool_factor = 10
+    cfg_small.model.d_model = 64
+    cfg_small.model.n_heads = 4
+    cfg_small.model.n_blocks = 2
+    cfg_small.model.conv2d_channels = 8
+
+    m_small = build_voxglue_model(cfg_small).eval()
+    assert m_small.use_dyn_skip and m_small.dyn_enc is not None
+    e_small = VoxGlueFeatureExtractor(cfg_small.audio).eval()
+    c_small = DiffVoxConsole(cfg_small, reverb_ir_sec=0.35).eval()
+
+    torch.manual_seed(2026)
+    n_s = cfg_small.audio.window_samples
+    v_base = torch.randn(2, n_s) * 0.08
+    b_base = torch.randn(2, 2, n_s) * 0.08
+    with torch.no_grad():
+        mix0, vw0, _, _, _, _, _ = infer_voxglue_batch(m_small, e_small, c_small, v_base, b_base, cfg_small)
+        for shift_db in (-15.0, 15.0):
+            sc = 10.0 ** (shift_db / 20.0)
+            mix_s, vw_s, _, _, _, _, _ = infer_voxglue_batch(m_small, e_small, c_small, v_base * sc, b_base, cfg_small)
+            rms0 = float(vw0.square().mean().sqrt().item())
+            rmss = float(vw_s.square().mean().sqrt().item())
+            diff_db = abs(20.0 * float(torch.log10(torch.tensor(rmss / max(rms0, 1e-8))).item()))
+            assert diff_db < 1e-4, f"v4.1 pre-anchor not invariant to {shift_db:+.0f} dB shift: {diff_db:.6f} dB"
+            assert torch.allclose(mix0, mix_s, atol=1e-4), f"mix_pred drifted under {shift_db:+.0f} dB vocal shift"
+
+    # 2. Full-song render_full_track preserves >= 8 dB verse-vs-chorus contrast AND is invariant to -12 dB whole-song shift
+    n_song = int(2.6 * sr)
+    v_song = torch.zeros(n_song)
+    t_seg = torch.arange(int(1.0 * sr), dtype=torch.float32) / sr
+    wave = torch.sin(2.0 * 3.14159265 * 300.0 * t_seg)
+    v_song[: int(1.0 * sr)] = wave * 0.04
+    v_song[int(1.4 * sr) : int(2.4 * sr)] = wave * 0.25
+    b_song = torch.randn(2, n_song) * 0.05
+    r_full0 = render_full_track(m_small, e_small, c_small, v_song, b_song, cfg_small, lock_global_params=True)
+    r_full_m12 = render_full_track(
+        m_small, e_small, c_small, v_song * (10.0 ** (-12.0 / 20.0)), b_song, cfg_small, lock_global_params=True
+    )
+    vw_f = r_full0["vocal_wet_stereo"]
+    ver_db = float(20.0 * torch.log10(vw_f[:, int(0.1 * sr) : int(0.9 * sr)].square().mean().sqrt() + 1e-8))
+    cho_db = float(20.0 * torch.log10(vw_f[:, int(1.5 * sr) : int(2.3 * sr)].square().mean().sqrt() + 1e-8))
+    assert (cho_db - ver_db) >= 8.0, f"v4.1 full-track collapsed verse/chorus contrast: {cho_db - ver_db:.2f} dB"
+    assert torch.allclose(r_full0["mix_stereo"], r_full_m12["mix_stereo"], atol=1e-4)
+
+    # 3. vocal_contour_loss: exact zero sensitivity to static global gain + active gradient to dyn_enc & rider_head
+    t_voc = torch.zeros(2, 2, n_s)
+    t_voc[:, :, : n_s // 2] = torch.randn(2, 2, n_s // 2) * 0.08
+    t_voc[:, :, n_s // 2 :] = torch.randn(2, 2, n_s - n_s // 2) * 0.16
+    p_voc = t_voc.clone()
+    p_voc[:, :, n_s // 2 :] *= 0.45  # dynamic mismatch in second half
+    c_loss_1 = vocal_contour_loss(p_voc, t_voc, sr)
+    c_loss_scaled = vocal_contour_loss(p_voc * 3.5, t_voc, sr)
+    assert float(c_loss_1) > 0.10, f"Expected substantial contour loss, got {float(c_loss_1)}"
+    assert abs(float(c_loss_1 - c_loss_scaled)) < 1e-5, f"vocal_contour_loss not gain-invariant: {c_loss_1} vs {c_loss_scaled}"
+
+    # Verify phrase_step_db degrader runs cleanly & finite
+    deg_step = DryVocalDegrader(sample_rate_hz=sr, profile="general", offset_span_db=9.5, phrase_step_db=4.0)
+    v_deg = deg_step(v_base)
+    assert v_deg.shape == v_base.shape and torch.isfinite(v_deg).all()
+
+    # 4. Straight-Through Relu->Tanh BGM carver (ste_zero_cut=True): exact 0.0 forward when logit < 0, non-zero recovery grad
+    m_small.train()
+    exp0 = m_small.experts[0]
+    with torch.no_grad():
+        exp0.bgm_cut_head[-1].weight.zero_()
+        exp0.bgm_cut_head[-1].bias.fill_(-0.5)
+    feats = e_small.extract(v_base, b_base)
+    _, _, _, c_train, _ = m_small.forward_all_experts(feats)
+    assert float(c_train[:, 0].abs().max().item()) == 0.0, f"STE carver non-zero at bias=-0.5: {c_train[:, 0].abs().max()}"
+    cut_tgt = torch.full_like(c_train[:, 0], 2.0)
+    m_small.zero_grad(set_to_none=True)
+    loss_ste = (c_train[:, 0] - cut_tgt).abs().mean()
+    loss_ste.backward()
+    b_grad = exp0.bgm_cut_head[-1].bias.grad
+    assert b_grad is not None and float(b_grad.max().item()) < -1e-4, f"STE failed to pull negative bias upward: {b_grad}"
+
+    # Also verify full backward through VoxGlueLoss.forward_moe delivers gradients to dyn_enc & rider_head
+    crit = VoxGlueLoss(cfg_small.training.loss_weights, sample_rate_hz=sr)
+    m_small.zero_grad(set_to_none=True)
+    pi, r_all, e_all, c_all, g_all = m_small.forward_all_experts(feats)
+    loss_moe, _ = crit.forward_moe(
+        c_small, v_base, b_base, b_base + t_voc, t_voc, pi, r_all, e_all, c_all, g_all,
+        is_true_stem=torch.tensor([1.0, 1.0]), bgm_cut_target_db=cut_tgt, tau=0.35, use_checkpoint=False,
+    )
+    loss_moe.backward()
+    dyn_grad = sum(float(p.grad.abs().sum().item()) for p in m_small.dyn_enc.parameters() if p.grad is not None)
+    assert dyn_grad > 1e-6, f"dyn_enc received zero gradient: {dyn_grad}"
+
+    # 5. Full 500-frame v4.1 ONNX opset-17 export + runtime JSON + Singee manifest check
+    model_full = build_voxglue_model(cfg_gen).eval()
+    with tempfile.TemporaryDirectory(prefix="voxglue-v41-onnx-") as tmp:
+        pack_dir = export_pack(model_full, cfg_gen, out_dir=tmp, fmt="onnx")
+        rcfg = json.loads((pack_dir / "voxglue_config.json").read_text(encoding="utf-8"))
+        assert rcfg["version"] == "0.4.1"
+        assert rcfg["inputShape"] == [1, 500, 171]
+        assert rcfg["preAnchorVocalLufs"] is True
+        assert rcfg["preAnchorTargetDb"] == -1.5
+        assert rcfg["expertDynamicsSkip"] is True
+        assert rcfg["outputRanges"]["globalParams"][0]["range"] == [-6.5, 6.5]
+        manifest_path = pack_dir / "model-manifest.json"
+        singee_manifest_cli = Path("/Users/zhaoziqian/singee/ops/manifest.py")
+        if singee_manifest_cli.is_file():
+            res = subprocess.run(
+                [sys.executable, str(singee_manifest_cli), "verify-model-manifest", "--manifest", str(manifest_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert res.returncode == 0, f"Singee manifest check failed: {res.stdout}\n{res.stderr}"
+
+
 if __name__ == "__main__":
     test_feature_extractor_shapes_and_ref_mask()
     print("[PASS] test_feature_extractor_shapes_and_ref_mask")
@@ -1388,6 +1517,8 @@ if __name__ == "__main__":
     print("[PASS] test_issue8_three_anchors_lufs_previews_and_level_invariance")
     test_corpus_v4_zero_approval_expansion_and_dedup()
     print("[PASS] test_corpus_v4_zero_approval_expansion_and_dedup")
+    test_v4_1_pre_anchor_dynamics_skip_contour_and_ste_cut()
+    print("[PASS] test_v4_1_pre_anchor_dynamics_skip_contour_and_ste_cut")
     test_onnx_export_and_manifest_schema()
     print("[PASS] test_onnx_export_and_manifest_schema")
     print("ALL VOXGLUE SMOKE TESTS PASSED")

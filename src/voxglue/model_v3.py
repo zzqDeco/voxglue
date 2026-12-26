@@ -182,12 +182,16 @@ class MixingExpertBranch(nn.Module):
         bgm_mid_cut_max_db: float,
         dropout: float,
         expert_idx: int,
+        dyn_skip_dim: int = 0,
+        ste_zero_cut: bool = False,
     ) -> None:
         super().__init__()
         self.eq_pool = eq_pool
         self.rider_max_db = float(rider_max_db)
         self.vocal_eq_max_db = float(vocal_eq_max_db)
         self.bgm_mid_cut_max_db = float(bgm_mid_cut_max_db)
+        self.dyn_skip_dim = int(dyn_skip_dim)
+        self.ste_zero_cut = bool(ste_zero_cut)
 
         self.tcn1 = GatedDilatedTCNLayer(d_model, dilation=2, dropout=dropout)
         self.tcn2 = GatedDilatedTCNLayer(d_model, dilation=6, dropout=dropout)
@@ -201,8 +205,9 @@ class MixingExpertBranch(nn.Module):
         )
         self.out_norm = nn.LayerNorm(d_model)
 
+        head_in_dim = d_model + self.dyn_skip_dim
         self.rider_head = nn.Sequential(
-            nn.Linear(d_model, d_model // 4),
+            nn.Linear(head_in_dim, d_model // 4),
             nn.GELU(),
             nn.Linear(d_model // 4, 1),
         )
@@ -212,7 +217,7 @@ class MixingExpertBranch(nn.Module):
             nn.Linear(d_model // 4, num_vocal_eq_bands),
         )
         self.bgm_cut_head = nn.Sequential(
-            nn.Linear(d_model, d_model // 4),
+            nn.Linear(head_in_dim, d_model // 4),
             nn.GELU(),
             nn.Linear(d_model // 4, num_bgm_cut_bands),
         )
@@ -224,7 +229,7 @@ class MixingExpertBranch(nn.Module):
 
         nn.init.zeros_(self.rider_head[-1].bias)
         nn.init.zeros_(self.vocal_eq_head[-1].bias)
-        nn.init.constant_(self.bgm_cut_head[-1].bias, -1.5)
+        nn.init.constant_(self.bgm_cut_head[-1].bias, -0.15 if self.ste_zero_cut else -1.5)
         prior = _EXPERT_GLOBAL_PRIORS[expert_idx % len(_EXPERT_GLOBAL_PRIORS)]
         with torch.no_grad():
             if len(prior) == num_global_params:
@@ -233,14 +238,16 @@ class MixingExpertBranch(nn.Module):
                 nn.init.zeros_(self.global_head[-1].bias)
 
     def forward(
-        self, x: torch.Tensor
+        self, x: torch.Tensor, dyn_feat: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         h = self.tcn1(x)
         h = self.tcn2(h)
         h = h + self.ffn(self.ffn_norm(h))
         h = self.out_norm(h)
 
-        r_raw = self.rider_head(h)
+        dyn_in = torch.cat([h, dyn_feat], dim=-1) if (self.dyn_skip_dim > 0 and dyn_feat is not None) else h
+
+        r_raw = self.rider_head(dyn_in)
         r_centered = r_raw - r_raw.mean(dim=1, keepdim=True)
         r_u = torch.tanh(r_centered)
         r_zero = r_u - r_u.mean(dim=1, keepdim=True)
@@ -252,7 +259,14 @@ class MixingExpertBranch(nn.Module):
             stride=self.eq_pool,
         ).transpose(1, 2)
         vocal_eq_db = self.vocal_eq_max_db * torch.tanh(self.vocal_eq_head(h_eq))
-        bgm_mid_cut_db = self.bgm_mid_cut_max_db * torch.sigmoid(self.bgm_cut_head(h))
+        if self.ste_zero_cut:
+            raw_cut = self.bgm_cut_head(dyn_in)
+            pos_cut = torch.tanh(F.relu(raw_cut))
+            if self.training:
+                pos_cut = pos_cut + 0.08 * (raw_cut - raw_cut.detach())
+            bgm_mid_cut_db = self.bgm_mid_cut_max_db * pos_cut
+        else:
+            bgm_mid_cut_db = self.bgm_mid_cut_max_db * torch.sigmoid(self.bgm_cut_head(dyn_in))
 
         g_in = torch.cat([h.mean(dim=1), h.amax(dim=1)], dim=-1)
         global_params = torch.sigmoid(self.global_head(g_in))
@@ -279,6 +293,17 @@ class VoxGlueMoENet(nn.Module):
         self.num_experts = max(2, int(m.num_experts))
         self.eq_pool = a.vocal_eq_pool_factor
         self.infer_moe_tau = float(m.infer_moe_tau)
+        self.use_dyn_skip = bool(m.expert_dynamics_skip and a.feature_set == "v4")
+        self.dyn_enc: nn.Module | None = (
+            nn.Sequential(
+                nn.Conv1d(12, 24, kernel_size=5, padding=2),
+                nn.GELU(),
+                nn.Conv1d(24, 24, kernel_size=15, padding=7),
+                nn.GELU(),
+            )
+            if self.use_dyn_skip
+            else None
+        )
 
         # 2D time-frequency encoders over (64 ERB + scalar dynamics) for each stream
         self.v_enc = TimeFreq2DFrontend(
@@ -352,6 +377,8 @@ class VoxGlueMoENet(nn.Module):
                     bgm_mid_cut_max_db=m.bgm_mid_cut_max_db,
                     dropout=m.dropout,
                     expert_idx=i,
+                    dyn_skip_dim=24 if self.use_dyn_skip else 0,
+                    ste_zero_cut=self.use_dyn_skip,
                 )
                 for i in range(self.num_experts)
             ]
@@ -362,6 +389,15 @@ class VoxGlueMoENet(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         v_raw = features[:, :, : self.v_dim]
         b_raw = features[:, :, self.v_dim : self.v_dim + self.b_dim]
+
+        dyn_feat: torch.Tensor | None = None
+        if self.use_dyn_skip and self.dyn_enc is not None:
+            # LayerNorm-free instantaneous & phrase-scale envelope cues (12 dims -> 24 dims)
+            v_dyn = v_raw[:, :, 64:71]  # v_rms, v_crest, v_f0, v_conf, v_sib, v_p90, v_rel
+            b_dyn = b_raw[:, :, 96:100]  # b_mid_rms, b_crest, b_side_rms, b_rel
+            vb_diff = v_raw[:, :, 64:65] - b_raw[:, :, 96:97]
+            dyn_raw = torch.cat([v_dyn, b_dyn, vb_diff], dim=-1)
+            dyn_feat = self.dyn_enc(dyn_raw.transpose(1, 2)).transpose(1, 2)
 
         v_h = self.v_enc(v_raw)
         b_h = self.b_enc(b_raw)
@@ -388,7 +424,7 @@ class VoxGlueMoENet(nn.Module):
         cuts: list[torch.Tensor] = []
         globs: list[torch.Tensor] = []
         for expert in self.experts:
-            r_db, e_db, c_db, g_p = expert(x)
+            r_db, e_db, c_db, g_p = expert(x, dyn_feat)
             riders.append(r_db)
             eqs.append(e_db)
             cuts.append(c_db)

@@ -180,45 +180,26 @@ def match_integrated_lufs(
     return scaled[0] if unbatched else scaled
 
 
-def compute_anchor_mixes(
+@torch.no_grad()
+def apply_vocal_pre_anchor(
     vocal_dry: torch.Tensor,
     bgm_stereo: torch.Tensor,
-    vocal_target: torch.Tensor | None = None,
     sample_rate_hz: int = 48_000,
-    blind_vocal_to_bgm_db: float = DEFAULT_BLIND_VOCAL_TO_BGM_DB,
-) -> dict[str, dict[str, torch.Tensor]]:
-    """Constructs the three standardized static-gain Baseline Anchors (`Issue #8`).
+    target_db: float = DEFAULT_BLIND_VOCAL_TO_BGM_DB,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Strictly blind K-weighted active-RMS vocal pre-anchoring (shared by Anchor-Blind-LUFS & v4.1).
 
-    Args:
-      vocal_dry: `(B, N)` mono dry vocal stem.
-      bgm_stereo: `(B, 2, N)` stereo accompaniment stem.
-      vocal_target: optional `(B, 2, N)` or `(B, N)` ground-truth reference vocal stem
-        (used ONLY by `oracle_gain_sum`; never read by `raw_dry_sum` or `blind_lufs_sum`).
+    Accepts either batched `(B, N)` + `(B, 2, N)` or single-track `(N,)` + `(2, N)`.
+    Uses purely relative frame-energy quantiles so multiplying `vocal_dry` by any constant `c > 0`
+    leaves the active VAD mask invariant and yields bit-identical anchored output within `±30 dB`.
     """
-    if vocal_dry.ndim != 2 or bgm_stereo.ndim != 3:
-        raise ValueError(
-            f"Expected vocal_dry (B, N) and bgm_stereo (B, 2, N), got {tuple(vocal_dry.shape)} and {tuple(bgm_stereo.shape)}"
-        )
-    bsz, n_samples = vocal_dry.shape
-    v_dry = vocal_dry.float()
-    b_st = bgm_stereo.float()
-    anchors: dict[str, dict[str, torch.Tensor]] = {}
+    unbatched = vocal_dry.ndim == 1
+    v_dry = vocal_dry.float().unsqueeze(0) if unbatched else vocal_dry.float()
+    b_st = bgm_stereo.float().unsqueeze(0) if bgm_stereo.ndim == 2 else bgm_stereo.float()
+    bsz, n_samples = v_dry.shape
 
-    # 1. Anchor-Raw: untouched mono dry vocal summed directly onto BGM
-    v_raw = v_dry.unsqueeze(1).expand(-1, 2, -1)
-    g_raw = torch.ones((bsz,), device=v_dry.device, dtype=torch.float32)
-    anchors["raw_dry_sum"] = {
-        "mix": b_st + v_raw,
-        "vocal": v_raw,
-        "gain_lin": g_raw,
-        "gain_db": torch.zeros_like(g_raw),
-    }
-
-    # 2. Anchor-Blind-LUFS: strictly blind VAD K-weighted active RMS static gain balance
-    #    Uses purely relative frame-energy quantiles so scaling vocal_dry by any constant c > 0
-    #    leaves the active mask invariant and produces bit-identical output (within safety rails).
-    v_kw = k_weight_48k(v_dry)  # (B, N)
-    b_kw = k_weight_48k(b_st)   # (B, 2, N)
+    v_kw = k_weight_48k(v_dry)
+    b_kw = k_weight_48k(b_st)
     frame_len = max(1, int(round(0.020 * float(sample_rate_hz))))
     n_frames = n_samples // frame_len
     if n_frames >= 1:
@@ -239,16 +220,60 @@ def compute_anchor_mixes(
     b_mask = (b_frm >= (0.18 * b_q75)).float()
     rms_b_act = torch.sqrt((b_frm.square() * b_mask).sum(dim=-1) / b_mask.sum(dim=-1).clamp_min(1.0))
 
-    target_ratio = 10.0 ** (float(blind_vocal_to_bgm_db) / 20.0)
+    target_ratio = 10.0 ** (float(target_db) / 20.0)
     min_gain = 10.0 ** (-30.0 / 20.0)
     max_gain = 10.0 ** (30.0 / 20.0)
     valid_v = (v_q90.squeeze(-1) > 1e-8) & (rms_v_act > 1e-12) & (rms_b_act > 1e-12)
-    g_blind = torch.where(
+    g_pre = torch.where(
         valid_v,
         ((rms_b_act * target_ratio) / rms_v_act.clamp_min(1e-12)).clamp(min_gain, max_gain),
         torch.ones_like(rms_v_act),
     )
-    v_blind = (v_dry * g_blind.unsqueeze(-1)).unsqueeze(1).expand(-1, 2, -1)
+    v_anchored = v_dry * g_pre.unsqueeze(-1)
+    if unbatched:
+        return v_anchored[0], g_pre[0]
+    return v_anchored, g_pre
+
+
+def compute_anchor_mixes(
+    vocal_dry: torch.Tensor,
+    bgm_stereo: torch.Tensor,
+    vocal_target: torch.Tensor | None = None,
+    sample_rate_hz: int = 48_000,
+    blind_vocal_to_bgm_db: float = DEFAULT_BLIND_VOCAL_TO_BGM_DB,
+) -> dict[str, dict[str, torch.Tensor]]:
+    """Constructs the three standardized static-gain Baseline Anchors (`Issue #8`).
+
+    Args:
+      vocal_dry: `(B, N)` mono dry vocal stem.
+      bgm_stereo: `(B, 2, N)` stereo accompaniment stem.
+      vocal_target: optional `(B, 2, N)` or `(B, N)` ground-truth reference vocal stem
+        (used ONLY by `oracle_gain_sum`; never read by `raw_dry_sum` or `blind_lufs_sum`).
+    """
+    if vocal_dry.ndim != 2 or bgm_stereo.ndim != 3:
+        raise ValueError(
+            f"Expected vocal_dry (B, N) and bgm_stereo (B, 2, N), got {tuple(vocal_dry.shape)} and {tuple(bgm_stereo.shape)}"
+        )
+    bsz, _ = vocal_dry.shape
+    v_dry = vocal_dry.float()
+    b_st = bgm_stereo.float()
+    anchors: dict[str, dict[str, torch.Tensor]] = {}
+
+    # 1. Anchor-Raw: untouched mono dry vocal summed directly onto BGM
+    v_raw = v_dry.unsqueeze(1).expand(-1, 2, -1)
+    g_raw = torch.ones((bsz,), device=v_dry.device, dtype=torch.float32)
+    anchors["raw_dry_sum"] = {
+        "mix": b_st + v_raw,
+        "vocal": v_raw,
+        "gain_lin": g_raw,
+        "gain_db": torch.zeros_like(g_raw),
+    }
+
+    # 2. Anchor-Blind-LUFS: strictly blind VAD K-weighted active RMS static gain balance
+    v_blind_mono, g_blind = apply_vocal_pre_anchor(
+        v_dry, b_st, sample_rate_hz=sample_rate_hz, target_db=blind_vocal_to_bgm_db
+    )
+    v_blind = v_blind_mono.unsqueeze(1).expand(-1, 2, -1)
     anchors["blind_lufs_sum"] = {
         "mix": b_st + v_blind,
         "vocal": v_blind,
@@ -485,8 +510,17 @@ def infer_voxglue_batch(
     bgm_stereo: torch.Tensor,
     cfg: VoxGlueConfig,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    """Runs deterministic eval inference matching `train_v3.py` (soft MoE routing when `infer_moe_tau > 0`)."""
-    features = extractor.extract(vocal_dry, bgm_stereo)
+    """Runs deterministic eval inference matching `train_v3.py` (with v4.1 blind pre-anchor when enabled)."""
+    if cfg.audio.pre_anchor_vocal_lufs:
+        vocal_in, _ = apply_vocal_pre_anchor(
+            vocal_dry,
+            bgm_stereo,
+            sample_rate_hz=cfg.audio.sample_rate_hz,
+            target_db=cfg.audio.pre_anchor_target_db,
+        )
+    else:
+        vocal_in = vocal_dry
+    features = extractor.extract(vocal_in, bgm_stereo)
     pi: torch.Tensor | None = None
     if hasattr(model, "_forward_core"):
         router_logits, pi, r_all, e_all, c_all, g_all = model._forward_core(features)
@@ -507,7 +541,7 @@ def infer_voxglue_batch(
         r_db, e_db, c_db, g_p = model(features)
 
     mix_pred, voc_wet, _ = console(
-        vocal_dry.float(), bgm_stereo.float(), r_db.float(), e_db.float(), c_db.float(), g_p.float()
+        vocal_in.float(), bgm_stereo.float(), r_db.float(), e_db.float(), c_db.float(), g_p.float()
     )
     return mix_pred, voc_wet, r_db, e_db, c_db, g_p, pi
 
@@ -814,7 +848,7 @@ def evaluate_checkpoint_benchmark(
                 for mi in range(cfg.model.num_experts):
                     pi_acc[mi] += float(mean_pi[mi].item()) * bsz
 
-            dec = decode_global_params(g_p)
+            dec = decode_global_params(g_p, vocal_gain_max_db=cfg.model.vocal_gain_max_db)
             for dk, dv in dec.items():
                 g_acc[dk] = g_acc.get(dk, 0.0) + float(dv.mean().item()) * bsz
             rider_std_acc += float(r_db.std(dim=1).mean().item()) * bsz

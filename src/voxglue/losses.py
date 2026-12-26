@@ -313,6 +313,57 @@ def short_term_loudness_loss_per_item(
     return 0.5 * total
 
 
+@torch.no_grad()
+def precompute_vocal_contour_targets(
+    target_stereo: torch.Tensor, sample_rate_hz: int = 48_000
+) -> list[dict[str, Any]]:
+    """Precomputes voiced-gated zero-mean relative log-power contours `(100 ms, 300 ms)` (`v4.1`).
+
+    Strictly invariant to static global gain (`c * pred`), focusing 100% of dynamic gradient on
+    active vocal phrase riding (`rider_db`) and compression without reverb-tail silence dilution.
+    """
+    outs: list[dict[str, Any]] = []
+    t_pow = target_stereo.float().square().mean(dim=1, keepdim=True)
+    for win_ms in (100, 300):
+        win_len = max(1, int(round(sample_rate_hz * win_ms * 0.001)))
+        hop_len = max(1, win_len // 2)
+        t_env = F.avg_pool1d(t_pow, kernel_size=win_len, stride=hop_len).clamp_min(EPS)
+        t_max = t_env.amax(dim=-1, keepdim=True)
+        w_act = (t_env > torch.maximum(torch.full_like(t_max, 1e-6), 0.025 * t_max)).float()
+        w_norm = w_act / w_act.sum(dim=-1, keepdim=True).clamp_min(1.0)
+        t_log = torch.log(t_env)
+        t_rel = t_log - (t_log * w_norm).sum(dim=-1, keepdim=True)
+        outs.append({"win_len": win_len, "hop_len": hop_len, "t_rel": t_rel, "w_norm": w_norm})
+    return outs
+
+
+def vocal_contour_loss_per_item(
+    pred_stereo: torch.Tensor, cached_targets: list[dict[str, Any]]
+) -> torch.Tensor:
+    """Per-item `(B,)` voiced-gated zero-mean dynamic vocal contour L1 error."""
+    p_pow = pred_stereo.float().square().mean(dim=1, keepdim=True)
+    total = pred_stereo.new_zeros((pred_stereo.shape[0],), dtype=torch.float32)
+    for entry in cached_targets:
+        win_len = int(entry["win_len"])
+        hop_len = int(entry["hop_len"])
+        w_norm = entry["w_norm"]
+        t_rel = entry["t_rel"]
+        p_env = F.avg_pool1d(p_pow, kernel_size=win_len, stride=hop_len).clamp_min(EPS)
+        p_log = torch.log(p_env)
+        p_rel = p_log - (p_log * w_norm).sum(dim=-1, keepdim=True)
+        total = total + ((p_rel - t_rel).abs() * w_norm).sum(dim=-1).squeeze(1)
+    return total / float(max(1, len(cached_targets)))
+
+
+def vocal_contour_loss(
+    pred_stereo: torch.Tensor, target_stereo: torch.Tensor, sample_rate_hz: int = 48_000
+) -> torch.Tensor:
+    """Scalar batch mean of voiced-gated zero-mean dynamic vocal contour L1 error."""
+    return vocal_contour_loss_per_item(
+        pred_stereo, precompute_vocal_contour_targets(target_stereo, sample_rate_hz)
+    ).mean()
+
+
 class StereoSpaceEnvelopeLoss(nn.Module):
     """Phase-invariant 16-band x ~85 ms coarse Mid/Side decay envelope loss (Issue #2).
 
@@ -477,6 +528,9 @@ class VoxGlueLoss(nn.Module):
         }
         if self.w.vocal_loudness > 0.0:
             metrics["voc_loud"] = float(voc_loud_loss.detach().item())
+        metrics["voc_contour"] = float(
+            vocal_contour_loss(vocal_wet_pred, vocal_target_stereo, self.sample_rate_hz).detach().item()
+        )
         if self.space_env is not None:
             metrics["space_env"] = float(space_loss.detach().item())
         return total, metrics
@@ -524,6 +578,11 @@ class VoxGlueLoss(nn.Module):
         cached_voc_loud = (
             precompute_loudness_targets(vocal_target_stereo, self.sample_rate_hz)
             if self.w.vocal_loudness > 0.0
+            else None
+        )
+        cached_voc_contour = (
+            precompute_vocal_contour_targets(vocal_target_stereo, self.sample_rate_hz)
+            if (self.w.vocal_contour_aux > 0.0 and has_any_true)
             else None
         )
         cached_space_targets = (
@@ -579,6 +638,9 @@ class VoxGlueLoss(nn.Module):
             if cached_voc_loud is not None:
                 voc_loud_l = short_term_loudness_loss_per_item(voc_wet, cached_voc_loud, self.sample_rate_hz)
                 tot_l = tot_l + self.w.vocal_loudness * voc_loud_l
+            if cached_voc_contour is not None:
+                voc_cnt_l = vocal_contour_loss_per_item(voc_wet, cached_voc_contour) * t_mask
+                tot_l = tot_l + self.w.vocal_contour_aux * voc_cnt_l
             if cached_space_targets is not None and self.space_env is not None:
                 space_l = self.space_env.forward_per_item(voc_wet, cached_space_targets) * t_mask
                 tot_l = tot_l + self.w.stereo_space_env * space_l
