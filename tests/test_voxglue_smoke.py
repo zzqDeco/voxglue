@@ -1032,6 +1032,186 @@ def test_v4_all_seven_issues_closed_loop() -> None:
             assert res.returncode == 0, f"Singee manifest check failed: {res.stdout}\n{res.stderr}"
 
 
+def test_issue8_three_anchors_lufs_previews_and_level_invariance() -> None:
+    import soundfile as sf
+    from torch.utils.data import DataLoader
+
+    from voxglue.benchmark import (
+        compute_anchor_mixes,
+        crest_factor_error_db,
+        evaluate_level_invariance,
+        evaluate_validation_anchors,
+        format_benchmark_markdown,
+        integrated_lufs_db,
+        match_integrated_lufs,
+        save_preview_wav_bundle,
+        stereo_width_error_db,
+    )
+    from voxglue.corpus_v3 import VoxGlueV3ShardDataset, _float_to_i16
+
+    sr = 48_000
+    # 1. Exact ITU-R BS.1770-4 calibration: stereo 1000 Hz full-scale sine -> 0.00 ± 0.05 LUFS
+    t2 = torch.arange(sr * 2, dtype=torch.float32) / float(sr)
+    sine_0db = torch.sin(2.0 * 3.141592653589793 * 1000.0 * t2).unsqueeze(0).expand(2, -1)
+    lufs_0 = float(integrated_lufs_db(sine_0db, sr).item())
+    assert abs(lufs_0 - 0.0) < 0.05, f"BS.1770-4 0 dBFS stereo 1 kHz sine expected ~0.0 LUFS, got {lufs_0:.4f}"
+
+    sine_m18 = sine_0db * (10.0 ** (-18.0 / 20.0))
+    lufs_m18 = float(integrated_lufs_db(sine_m18, sr).item())
+    assert abs(lufs_m18 - (-18.0)) < 0.05, f"Expected -18.0 LUFS, got {lufs_m18:.4f}"
+
+    matched = match_integrated_lufs(sine_m18 * (10.0 ** (-8.0 / 20.0)), -16.0, sr, peak_ceiling=0.99)
+    lufs_matched = float(integrated_lufs_db(matched, sr).item())
+    assert abs(lufs_matched - (-16.0)) < 0.05, f"match_integrated_lufs drifted: {lufs_matched:.4f}"
+
+    # 2. Anchor-Oracle-Gain mathematical invariants (< 1e-4 dB RMS error, zero Side/reverb, zero EQ/dynamics)
+    torch.manual_seed(2026)
+    n_s = sr * 2
+    vocal_dry = torch.randn(2, n_s) * 0.05
+    bgm_stereo = torch.randn(2, 2, n_s) * 0.08
+    # Construct stereo target vocal with different L/R stereo width + spectral tilt + different loudness
+    v_tgt_l = torch.randn(2, n_s) * 0.14
+    v_tgt_r = torch.randn(2, n_s) * 0.11
+    vocal_target = torch.stack([v_tgt_l, v_tgt_r], dim=1)
+
+    anchors = compute_anchor_mixes(vocal_dry, bgm_stereo, vocal_target=vocal_target, sample_rate_hz=sr)
+    assert set(anchors.keys()) == {"raw_dry_sum", "blind_lufs_sum", "oracle_gain_sum"}
+
+    ora = anchors["oracle_gain_sum"]
+    ora_rms = torch.sqrt(ora["vocal"].square().mean(dim=(1, 2)))
+    tgt_rms = torch.sqrt(vocal_target.square().mean(dim=(1, 2)))
+    rms_err_db = (20.0 * torch.log10(ora_rms / tgt_rms)).abs().max().item()
+    assert rms_err_db < 1e-4, f"Anchor-Oracle-Gain RMS error exceeded 1e-4 dB: {rms_err_db:.6e}"
+    # Zero stereo Side channel (no reverb/widening)
+    side_max = float((ora["vocal"][:, 0, :] - ora["vocal"][:, 1, :]).abs().max().item())
+    assert side_max == 0.0, f"Anchor-Oracle-Gain introduced Side energy: {side_max}"
+    # Pure scalar gain across every sample (no EQ/compression/rider)
+    reconstructed = ora["vocal"][:, 0, :] / ora["gain_lin"].unsqueeze(-1)
+    assert torch.allclose(reconstructed, vocal_dry, atol=1e-6), "Anchor-Oracle-Gain altered waveform shape (EQ/dynamics)"
+    assert torch.allclose(ora["mix"], bgm_stereo + ora["vocal"], atol=1e-6)
+
+    # 3. Anchor-Blind-LUFS strict blindness + ±10 dB input vocal scale invariance (< 1e-4 dB)
+    anchors_other_tgt = compute_anchor_mixes(vocal_dry, bgm_stereo, vocal_target=vocal_target * 3.7, sample_rate_hz=sr)
+    assert torch.allclose(
+        anchors["blind_lufs_sum"]["mix"], anchors_other_tgt["blind_lufs_sum"]["mix"], atol=1e-7
+    ), "Anchor-Blind-LUFS leaked vocal_target"
+
+    for shift_db in (-10.0, 10.0):
+        scale = 10.0 ** (shift_db / 20.0)
+        anc_s = compute_anchor_mixes(vocal_dry * scale, bgm_stereo, vocal_target=None, sample_rate_hz=sr)
+        rms_base = float(anchors["blind_lufs_sum"]["vocal"].square().mean().sqrt().item())
+        rms_shift = float(anc_s["blind_lufs_sum"]["vocal"].square().mean().sqrt().item())
+        diff_db = abs(20.0 * float(torch.log10(torch.tensor(rms_shift / rms_base)).item()))
+        assert diff_db < 1e-4, f"Anchor-Blind-LUFS not invariant to {shift_db:+.0f} dB shift: {diff_db:.6f} dB"
+        assert torch.allclose(anc_s["blind_lufs_sum"]["mix"], anchors["blind_lufs_sum"]["mix"], atol=1e-5)
+
+    # 4. Extended metrics sanity (Crest Factor & Stereo Width)
+    assert crest_factor_error_db(vocal_target, vocal_target, sr) < 1e-5
+    assert stereo_width_error_db(vocal_target, vocal_target, sr) < 1e-5
+    assert stereo_width_error_db(ora["vocal"], vocal_target, sr) > 10.0
+
+    # 5. Equal-LUFS preview export writes *_dry_lufs_norm.wav aligned to target LUFS
+    mix_target = (bgm_stereo + vocal_target) * 0.5
+    mix_pred = (bgm_stereo + ora["vocal"]) * 0.5
+    with tempfile.TemporaryDirectory(prefix="voxglue-issue8-preview-") as tmp:
+        written = save_preview_wav_bundle(
+            Path(tmp),
+            "epoch_001",
+            sr,
+            vocal_dry[0],
+            bgm_stereo[0],
+            mix_pred[0],
+            mix_target[0],
+            vocal_target_2d=vocal_target[0],
+            export_full_ab=True,
+        )
+        for key in ("dry_raw", "dry_lufs_norm", "voxglue", "target", "voxglue_lufs_norm", "oracle_lufs_norm"):
+            assert written[key].is_file(), f"Missing preview file: {key}"
+        dry_norm_wav, r_sr = sf.read(str(written["dry_lufs_norm"]), dtype="float32", always_2d=True)
+        tgt_wav, _ = sf.read(str(written["target"]), dtype="float32", always_2d=True)
+        assert r_sr == sr
+        lufs_dn = float(integrated_lufs_db(torch.from_numpy(dry_norm_wav.T), sr).item())
+        lufs_tg = float(integrated_lufs_db(torch.from_numpy(tgt_wav.T), sr).item())
+        assert abs(lufs_dn - lufs_tg) < 0.08, f"Preview dry_lufs_norm mismatch: {lufs_dn:.2f} vs {lufs_tg:.2f}"
+
+    # 6. End-to-end evaluate_validation_anchors + evaluate_level_invariance + Markdown formatter on compact v4_moe CPU
+    root = Path(__file__).resolve().parents[1]
+    cfg_small = VoxGlueConfig.from_yaml(root / "configs" / "voxglue_v4_general.yaml")
+    cfg_small.audio.window_frames = 50
+    cfg_small.audio.vocal_eq_pool_factor = 10
+    cfg_small.model.d_model = 64
+    cfg_small.model.n_heads = 4
+    cfg_small.model.n_blocks = 2
+    cfg_small.model.conv2d_channels = 8
+    n_win = cfg_small.audio.window_samples
+    v_clean = torch.randn(2, n_win) * 0.08
+    v_df3 = v_clean.mean(dim=0)
+    b_st = torch.randn(2, n_win) * 0.08
+    m_st = v_clean + b_st
+    windows = [
+        {
+            "track_uid": f"musdb18hq/test/s{k}",
+            "is_true_stem": 1,
+            "mix_i16": _float_to_i16(m_st),
+            "bgm_i16": _float_to_i16(b_st),
+            "voc_clean_i16": _float_to_i16(v_clean),
+            "voc_df3_i16": _float_to_i16(v_df3),
+        }
+        for k in range(2)
+    ]
+    with tempfile.TemporaryDirectory(prefix="voxglue-issue8-eval-") as tmp:
+        sp = Path(tmp) / "val_gold.pt"
+        torch.save({"windows": windows, "shard_idx": 0}, sp)
+        val_ds = VoxGlueV3ShardDataset(
+            [sp], vocal_profile="general", target_samples=n_win, varispeed_semitones=0.0, true_stem_only=True, deterministic=True
+        )
+        val_loader = DataLoader(val_ds, batch_size=2, shuffle=False)
+        degrader = DryVocalDegrader(sample_rate_hz=sr, profile="general").eval()
+        criterion = VoxGlueLoss(cfg_small.training.loss_weights, sample_rate_hz=sr).eval()
+        val_anc = evaluate_validation_anchors(val_loader, degrader, criterion, cfg_small, torch.device("cpu"))
+        for k in ("raw_dry_sum", "blind_lufs_sum", "oracle_gain_sum"):
+            assert k in val_anc and val_anc[k]["loss"] > 0.0 and torch.isfinite(torch.tensor(val_anc[k]["loss"]))
+
+        m_small = build_voxglue_model(cfg_small).eval()
+        e_small = VoxGlueFeatureExtractor(cfg_small.audio).eval()
+        c_small = DiffVoxConsole(cfg_small, reverb_ir_sec=0.35).eval()
+        li = evaluate_level_invariance(
+            m_small,
+            e_small,
+            c_small,
+            criterion,
+            val_loader,
+            degrader,
+            cfg_small,
+            torch.device("cpu"),
+            offsets_db=(-12.0, 0.0, 12.0),
+        )
+        assert len(li["curves"]["voxglue"]) == 3
+        assert li["summary"]["blind_lufs_sum"]["voc_lufs_spread_db"] < 0.05
+        md = format_benchmark_markdown(
+            {
+                "pack_id": cfg_small.pack_id,
+                "version": cfg_small.version,
+                "arch": cfg_small.model.arch,
+                "vocal_profile": cfg_small.training.vocal_profile,
+                "checkpoint_epoch": 1,
+                "num_segments": 2,
+                "seed": 20261224,
+                "val_anchors": val_anc,
+                "voxglue": val_anc["oracle_gain_sum"],
+                "deltas": {
+                    "vs_raw_dry_sum": {"loss": {"delta": -0.1, "pct_reduction": 5.0}},
+                    "vs_blind_lufs_sum": {"loss": {"delta": -0.05, "pct_reduction": 2.5}},
+                    "vs_oracle_gain_sum": {"loss": {"delta": 0.0, "pct_reduction": 0.0}},
+                },
+                "expert_pi": [0.25, 0.25, 0.25, 0.25],
+                "dsp_telemetry": {"vocal_gain_db": 0.0},
+                "level_invariance": li,
+            }
+        )
+        assert "Anchor-Oracle-Gain" in md and "±12 dB" in md
+
+
 if __name__ == "__main__":
     test_feature_extractor_shapes_and_ref_mask()
     print("[PASS] test_feature_extractor_shapes_and_ref_mask")
@@ -1059,6 +1239,8 @@ if __name__ == "__main__":
     print("[PASS] test_v3_1_zero_mean_rider_mid_mask_and_spatial_gate")
     test_v4_all_seven_issues_closed_loop()
     print("[PASS] test_v4_all_seven_issues_closed_loop")
+    test_issue8_three_anchors_lufs_previews_and_level_invariance()
+    print("[PASS] test_issue8_three_anchors_lufs_previews_and_level_invariance")
     test_onnx_export_and_manifest_schema()
     print("[PASS] test_onnx_export_and_manifest_schema")
     print("ALL VOXGLUE SMOKE TESTS PASSED")

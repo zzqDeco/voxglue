@@ -17,6 +17,7 @@ import torch
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
+from voxglue.benchmark import evaluate_validation_anchors, save_preview_wav_bundle
 from voxglue.config import VoxGlueConfig
 from voxglue.corpus_v3 import VoxGlueV3ShardDataset
 from voxglue.datasets import available_host_ram_gb
@@ -64,12 +65,16 @@ def _save_preview_wavs(
     mix_pred: torch.Tensor,
     mix_target: torch.Tensor,
 ) -> None:
-    out_dir = save_dir / "previews"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    dry_mix = (bgm_stereo[0] + vocal_dry[0].unsqueeze(0)).clamp(-1.0, 1.0)
-    sf.write(str(out_dir / f"{tag}_dry_raw.wav"), dry_mix.detach().cpu().T.numpy(), sr, subtype="PCM_16")
-    sf.write(str(out_dir / f"{tag}_voxglue.wav"), mix_pred[0].detach().cpu().clamp(-1.0, 1.0).T.numpy(), sr, subtype="PCM_16")
-    sf.write(str(out_dir / f"{tag}_target.wav"), mix_target[0].detach().cpu().clamp(-1.0, 1.0).T.numpy(), sr, subtype="PCM_16")
+    save_preview_wav_bundle(
+        save_dir / "previews",
+        tag,
+        sr,
+        vocal_dry[0],
+        bgm_stereo[0],
+        mix_pred[0],
+        mix_target[0],
+        export_full_ab=False,
+    )
 
 
 def _stage_shards_locally(corpus_dir: Path, local_cache_dir: Path) -> tuple[list[Path], Path]:
@@ -241,6 +246,7 @@ def run_v3_training(args: argparse.Namespace) -> None:
     start_epoch = 1
     best_val_loss = math.inf
     history: list[dict[str, Any]] = []
+    val_anchors: dict[str, dict[str, float]] | None = None
 
     local_latest = work_dir / "latest.pt"
     local_best = work_dir / "best.pt"
@@ -254,6 +260,8 @@ def run_v3_training(args: argparse.Namespace) -> None:
                 start_epoch = int(ckpt.get("epoch", 0)) + 1
                 best_val_loss = float(ckpt.get("best_val_loss", math.inf))
                 history = list(ckpt.get("history", []))
+                if isinstance(ckpt.get("val_anchors"), dict):
+                    val_anchors = ckpt["val_anchors"]
                 for _ in range(min(total_stage1, max(0, start_epoch - 1))):
                     scheduler.step()
                 print(f"[voxglue.train_v3] resumed from {cand} at epoch {start_epoch - 1}", flush=True)
@@ -262,6 +270,28 @@ def run_v3_training(args: argparse.Namespace) -> None:
             _atomic_copy(save_dir / "best.pt", local_best)
 
     val_loader = DataLoader(val_ds, batch_size=cfg.training.batch_size, shuffle=False, num_workers=0, pin_memory=device.type == "cuda")
+    if val_anchors is None:
+        t_anc0 = time.perf_counter()
+        val_anchors = evaluate_validation_anchors(
+            val_loader,
+            val_degrader,
+            criterion,
+            cfg,
+            device=device,
+            gpu_varispeed=gpu_varispeed,
+            seed=20261224,
+        )
+        _atomic_write_text(json.dumps(val_anchors, indent=2) + "\n", save_dir / "val_anchors.json")
+        raw_a = val_anchors["raw_dry_sum"]
+        bl_a = val_anchors["blind_lufs_sum"]
+        or_a = val_anchors["oracle_gain_sum"]
+        print(
+            f"[voxglue.train_v3] val_anchors computed in {time.perf_counter() - t_anc0:.2f}s (seed=20261224):\n"
+            f"  Anchor-Raw        (raw_dry_sum)    : loss={raw_a['loss']:.4f} (mix={raw_a['mix_stft']:.4f}, loud={raw_a['loudness']:.4f})\n"
+            f"  Anchor-Blind-LUFS (blind_lufs_sum) : loss={bl_a['loss']:.4f} (mix={bl_a['mix_stft']:.4f}, loud={bl_a['loudness']:.4f})\n"
+            f"  Anchor-Oracle-Gain(oracle_gain_sum): loss={or_a['loss']:.4f} (mix={or_a['mix_stft']:.4f}, loud={or_a['loudness']:.4f})",
+            flush=True,
+        )
     amp_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
     scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16)) if device.type == "cuda" else None
     exported_best_once = False
@@ -524,8 +554,25 @@ def run_v3_training(args: argparse.Namespace) -> None:
             val_avg: dict[str, Any] = {k: v / max(1, val_steps) for k, v in val_totals.items()}
             val_avg["expert_pi"] = [round(x / max(1, val_steps), 3) for x in val_pi_acc]
 
+            val_loss = float(val_avg.get("loss", math.inf))
+            raw_loss = float(val_anchors["raw_dry_sum"]["loss"])
+            blind_loss = float(val_anchors["blind_lufs_sum"]["loss"])
+            oracle_loss = float(val_anchors["oracle_gain_sum"]["loss"])
+            delta_raw = val_loss - raw_loss
+            pct_raw = 100.0 * (raw_loss - val_loss) / max(raw_loss, 1e-8)
+            delta_blind = val_loss - blind_loss
+            pct_blind = 100.0 * (blind_loss - val_loss) / max(blind_loss, 1e-8)
+            delta_oracle = val_loss - oracle_loss
+            pct_oracle = 100.0 * (oracle_loss - val_loss) / max(oracle_loss, 1e-8)
+            val_avg["delta_vs_raw"] = round(delta_raw, 5)
+            val_avg["pct_vs_raw"] = round(pct_raw, 2)
+            val_avg["delta_vs_blind"] = round(delta_blind, 5)
+            val_avg["pct_vs_blind"] = round(pct_blind, 2)
+            val_avg["delta_vs_oracle"] = round(delta_oracle, 5)
+            val_avg["pct_vs_oracle"] = round(pct_oracle, 2)
+
             elapsed = time.perf_counter() - t0
-            rec = {
+            rec: dict[str, Any] = {
                 "epoch": epoch,
                 "stage": "stage2_true_polish" if in_stage2 else "stage1_joint_moe",
                 "tau": round(tau, 4),
@@ -534,9 +581,10 @@ def run_v3_training(args: argparse.Namespace) -> None:
                 "train": train_avg,
                 "val": val_avg,
             }
+            if not any(isinstance(h, dict) and "val_anchors" in h for h in history):
+                rec["val_anchors"] = val_anchors
             history.append(rec)
 
-            val_loss = float(val_avg.get("loss", math.inf))
             is_best = val_loss < best_val_loss
             if is_best:
                 best_val_loss = val_loss
@@ -552,6 +600,7 @@ def run_v3_training(args: argparse.Namespace) -> None:
                 "model_state_dict": cpu_model_state,
                 "optimizer_state_dict": optimizer.state_dict(),
                 "config": cfg.to_dict(),
+                "val_anchors": val_anchors,
                 "history": list(history),
             }
             _atomic_torch_save(ckpt_payload, local_latest)
@@ -596,7 +645,8 @@ def run_v3_training(args: argparse.Namespace) -> None:
             print(
                 f"[ep {epoch:02d}/{total_epochs:02d} {'S2' if in_stage2 else 'S1'}] {elapsed:.1f}s | "
                 f"tau={tau:.2f} | train={train_avg.get('loss', 0):.4f} | "
-                f"val={val_loss:.4f} (loud={val_avg.get('loudness', 0):.4f}, mix={val_avg.get('mix_stft', 0):.4f}) "
+                f"val={val_loss:.4f} (loud={val_avg.get('loudness', 0):.4f}, mix={val_avg.get('mix_stft', 0):.4f}) | "
+                f"Δblind={delta_blind:+.4f} ({pct_blind:+.1f}%) | Δoracle={delta_oracle:+.4f} ({pct_oracle:+.1f}%) "
                 f"| exp_resp={train_avg['expert_resp']} {'(*best*)' if is_best else ''}",
                 flush=True,
             )
