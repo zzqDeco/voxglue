@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 EPS = 1e-8
 
@@ -27,6 +29,7 @@ class DryVocalDegrader(nn.Module):
         n_fft: int = 2048,
         hop_length: int = 512,
         profile: str = "general",
+        offset_span_db: float | None = None,
     ) -> None:
         super().__init__()
         if profile not in ("general", "dfnet3"):
@@ -35,6 +38,7 @@ class DryVocalDegrader(nn.Module):
         self.n_fft = n_fft
         self.hop_length = hop_length
         self.profile = profile
+        self.offset_span_db = offset_span_db
         freqs = torch.linspace(0.0, float(sample_rate_hz) * 0.5, n_fft // 2 + 1)
         self.register_buffer("freqs", freqs, persistent=False)
         self.register_buffer(
@@ -63,7 +67,11 @@ class DryVocalDegrader(nn.Module):
         phase1 = torch.empty(bsz, 1, device=device, dtype=dtype).uniform_(0.0, 2.0 * math.pi)
         phase2 = torch.empty(bsz, 1, device=device, dtype=dtype).uniform_(0.0, 2.0 * math.pi)
         amp_db = torch.empty(bsz, 1, device=device, dtype=dtype).uniform_(0.0, 4.5 if is_df3 else 5.0)
-        offset_span = 7.0 if is_df3 else 8.0
+        offset_span = (
+            float(self.offset_span_db)
+            if self.offset_span_db is not None
+            else (7.0 if is_df3 else 8.0)
+        )
         offset_db = torch.empty(bsz, 1, device=device, dtype=dtype).uniform_(-offset_span, offset_span)
         drift_db = offset_db + amp_db * (
             0.65 * torch.sin(2.0 * math.pi * freq1 * t + phase1)
@@ -141,18 +149,27 @@ def apply_covariant_gain_aug(
     vocal_target_stereo: torch.Tensor,
     mix_target: torch.Tensor,
     span_db: float,
+    min_db: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Applies identical joint dB gain scaling to BGM, vocal target, and mix target.
 
     Preserves the exact vocal-to-BGM loudness ratio and keeps `bgm_stereo` as a physically
     consistent loudness anchor while clamping upward gain to avoid clipping `mix_target` above
-    `0.98` (below `DiffVoxConsole`'s `-1 dBFS` soft limiter ceiling).
+    `0.98` (below `DiffVoxConsole`'s `-1 dBFS` soft limiter ceiling). When `min_db` is set
+    (e.g. `-6.5` with `span_db=2.5`), allows asymmetric downward target headroom so unclipped
+    hot vocals up to `+11 dB` above target vocal level are represented during training.
     """
-    if span_db <= 0.0:
+    low_db = float(min_db) if min_db is not None else -float(span_db)
+    high_db = float(span_db)
+    if low_db == 0.0 and high_db == 0.0:
         return bgm_stereo, vocal_target_stereo, mix_target
+    if min_db is None and span_db <= 0.0:
+        return bgm_stereo, vocal_target_stereo, mix_target
+    lo = min(low_db, high_db)
+    hi = max(low_db, high_db)
     joint_db = torch.empty(
         bgm_stereo.shape[0], 1, 1, device=bgm_stereo.device, dtype=bgm_stereo.dtype
-    ).uniform_(-span_db, span_db)
+    ).uniform_(lo, hi)
     raw_scale = torch.pow(10.0, joint_db / 20.0)
     mix_peak = mix_target.abs().amax(dim=(1, 2), keepdim=True).clamp_min(1e-4)
     max_scale = (0.98 / mix_peak).clamp_min(1.0)
@@ -162,3 +179,314 @@ def apply_covariant_gain_aug(
         vocal_target_stereo * joint_scale,
         mix_target * joint_scale,
     )
+
+
+@torch.no_grad()
+def apply_covariant_headroom_aug(
+    vocal_mono: torch.Tensor,
+    vocal_target_stereo: torch.Tensor,
+    bgm_stereo: torch.Tensor,
+    mix_target: torch.Tensor,
+    min_db: float,
+    max_db: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Scales ALL 4 stems identically to create symmetric headroom without vocal/BGM ratio bias.
+
+    Because `vocal_mono` scales together with `(vocal_target_stereo, bgm_stereo, mix_target)`,
+    `E[vocal_mono / vocal_target] == 1.0` strictly (zero negative gain bias), while lowering
+    baseline peaks so subsequent symmetric `±9.5 dB` vocal level perturbations avoid asymmetric
+    `0.98` full-scale peak clipping.
+    """
+    lo = min(float(min_db), float(max_db))
+    hi = max(float(min_db), float(max_db))
+    if lo == 0.0 and hi == 0.0:
+        return vocal_mono, vocal_target_stereo, bgm_stereo, mix_target
+    joint_db = torch.empty(
+        bgm_stereo.shape[0], 1, 1, device=bgm_stereo.device, dtype=bgm_stereo.dtype
+    ).uniform_(lo, hi)
+    raw_scale = torch.pow(10.0, joint_db / 20.0)
+    mix_peak = mix_target.abs().amax(dim=(1, 2), keepdim=True).clamp_min(1e-4)
+    max_scale = (0.98 / mix_peak).clamp_min(1.0)
+    joint_scale = torch.minimum(raw_scale, max_scale)
+    return (
+        vocal_mono * joint_scale.squeeze(1),
+        vocal_target_stereo * joint_scale,
+        bgm_stereo * joint_scale,
+        mix_target * joint_scale,
+    )
+
+
+@torch.no_grad()
+def apply_bgm_mid_masking_aug(
+    bgm_stereo: torch.Tensor,
+    vocal_mono: torch.Tensor,
+    console: Any,
+    max_boost_db: float,
+    prob: float = 0.30,
+    return_target: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Applies vocal-activity-gated minimum-phase Mid-presence congestion to `bgm_stereo`.
+
+    Uses `console._apply_min_phase_band_eq` with `console.bgm_cut_{real,imag}_basis` in reverse
+    (`+syn_boost_db`) so `DiffVoxConsole`'s dynamic Mid carver (`-bgm_mid_cut_db`) is its exact
+    minimum-phase inverse while leaving the Side channel untouched and keeping silent-vocal
+    frames at `0 dB` (preserving the broadband loudness anchor). When `return_target=True`,
+    returns `(bgm_out, syn_cut_target_db)` of shape `(B, T_frames, K)` for direct auxiliary
+    supervision (`0.0` on clean studio items, `syn_boost_db` on Mid-congested karaoke items).
+    """
+    bsz, _, n_samples = bgm_stereo.shape
+    device = bgm_stereo.device
+    hop = int(console.hop_length)
+    t_frames = max(1, n_samples // hop)
+    num_bands = int(console.bgm_cut_real_basis.shape[0])
+    target_cut_db = bgm_stereo.new_zeros((bsz, t_frames, num_bands), dtype=torch.float32)
+
+    if max_boost_db <= 0.0 or prob <= 0.0:
+        return (bgm_stereo, target_cut_db) if return_target else bgm_stereo
+    sel = torch.rand(bsz, device=device) < float(prob)
+    if not bool(sel.any().item()):
+        return (bgm_stereo, target_cut_db) if return_target else bgm_stereo
+
+    idx = sel.nonzero(as_tuple=True)[0]
+    bgm_sub = bgm_stereo[idx]
+    voc_sub = vocal_mono[idx]
+    b_sub = int(idx.shape[0])
+
+    v_pow = voc_sub.float().square().unsqueeze(1)
+    env = F.avg_pool1d(v_pow, kernel_size=hop * 2, stride=hop, padding=hop)[..., :t_frames].sqrt()
+    env = F.avg_pool1d(env, kernel_size=15, stride=1, padding=7)[..., :t_frames]
+    ref = env.quantile(0.90, dim=-1, keepdim=True).clamp_min(1e-3)
+    env_clean = (env - 1e-4).clamp_min(0.0)
+    act = (env_clean / (0.35 * ref + env_clean + EPS)).clamp(0.0, 1.0).transpose(1, 2)  # (B_sub, T, 1)
+
+    k_grid = torch.arange(num_bands, device=device, dtype=torch.float32).view(1, 1, num_bands)
+    hi_center = max(0.6, float(max(1, num_bands - 1)) - 0.5)
+    center_k = torch.empty(b_sub, 1, 1, device=device, dtype=torch.float32).uniform_(0.5, hi_center)
+    band_prof = torch.exp(-0.5 * ((k_grid - center_k) / 1.15).square())
+    lo_boost = min(1.0, float(max_boost_db))
+    peak_db = torch.empty(b_sub, 1, 1, device=device, dtype=torch.float32).uniform_(
+        lo_boost, float(max_boost_db)
+    )
+    syn_boost_db = peak_db * band_prof * act  # (B_sub, T, K)
+
+    bgm_mid = 0.5 * (bgm_sub[:, 0, :] + bgm_sub[:, 1, :])
+    bgm_side = 0.5 * (bgm_sub[:, 0, :] - bgm_sub[:, 1, :])
+    hop_eq = (int(console.n_fft) // 4) if int(getattr(console, "console_version", 1)) >= 4 else hop
+    bgm_mid_boosted = console._apply_min_phase_band_eq(
+        bgm_mid,
+        syn_boost_db.to(dtype=bgm_mid.dtype),
+        console.bgm_cut_real_basis,
+        console.bgm_cut_imag_basis,
+        hop_length=hop_eq,
+    )
+    # Mild low-crest karaoke density cue on Mid ONLY during active singing (preserving RMS anchor)
+    if int(getattr(console, "console_version", 1)) >= 4:
+        mid_rms = bgm_mid_boosted.float().square().mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-4)
+        drive = 1.65 / (mid_rms * 3.2).clamp_min(1e-3)
+        comp_mid = torch.tanh(bgm_mid_boosted.float() * drive) / drive
+        comp_rms = comp_mid.square().mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-4)
+        comp_mid = comp_mid * (mid_rms / comp_rms)
+        act_audio = F.interpolate(
+            act.transpose(1, 2), size=n_samples, mode="linear", align_corners=True
+        ).squeeze(1)
+        bgm_mid_boosted = (
+            bgm_mid_boosted.float() * (1.0 - 0.5 * act_audio) + comp_mid * (0.5 * act_audio)
+        ).to(dtype=bgm_mid.dtype)
+
+    bgm_sub_out = torch.stack([bgm_mid_boosted + bgm_side, bgm_mid_boosted - bgm_side], dim=1)
+    pk = bgm_sub_out.abs().amax(dim=(1, 2), keepdim=True).clamp_min(1e-4)
+    bgm_sub_out = torch.where(pk > 0.98, bgm_sub_out * (0.98 / pk), bgm_sub_out)
+
+    out = bgm_stereo.clone()
+    out[idx] = bgm_sub_out
+    target_cut_db[idx] = syn_boost_db
+    return (out, target_cut_db) if return_target else out
+
+
+@torch.no_grad()
+def _windowed_sinc_resample_1d(x: torch.Tensor, target_len: int, half_taps: int = 8) -> torch.Tensor:
+    """High-fidelity pure-PyTorch 16-tap Hann-windowed sinc resampler for `(C, L_in) -> (C, target_len)`.
+
+    Preserves full `20 kHz` high-frequency air and exact linear stem superposition (`mix == bgm + vocal`).
+    """
+    src_len = x.shape[-1]
+    if src_len == target_len:
+        return x
+    device = x.device
+    x_f = x.float()
+    ratio = float(src_len - 1) / float(max(1, target_len - 1))
+    pos = torch.arange(target_len, device=device, dtype=torch.float32) * ratio  # (T_out,)
+    center = torch.floor(pos).to(torch.long)  # (T_out,)
+    frac = pos - center.to(torch.float32)  # [0, 1)
+
+    offsets = torch.arange(-half_taps + 1, half_taps + 1, device=device, dtype=torch.long)  # (2K,)
+    idx = (center.unsqueeze(-1) + offsets.unsqueeze(0)).clamp(0, src_len - 1)  # (T_out, 2K)
+    dt = offsets.unsqueeze(0).to(torch.float32) - frac.unsqueeze(-1)  # (T_out, 2K)
+
+    # Anti-aliasing cutoff when downsampling (ratio > 1.0)
+    cutoff = min(1.0, 1.0 / max(ratio, 1e-6))
+    sinc = torch.sinc(dt * cutoff)
+    win = 0.5 * (1.0 + torch.cos(math.pi * dt / float(half_taps))) * (dt.abs() <= float(half_taps))
+    w = sinc * win
+    w = w / w.sum(dim=-1, keepdim=True).clamp_min(1e-8)  # (T_out, 2K)
+
+    # Gather along time dim in chunks of 65536 output samples to keep memory tiny
+    out = torch.empty((x_f.shape[0], target_len), device=device, dtype=torch.float32)
+    step = 65536
+    for s0 in range(0, target_len, step):
+        s1 = min(target_len, s0 + step)
+        gathered = x_f[:, idx[s0:s1]]  # (C, chunk, 2K)
+        out[:, s0:s1] = (gathered * w[s0:s1].unsqueeze(0)).sum(dim=-1)
+    return out.to(dtype=x.dtype)
+
+
+@torch.no_grad()
+def apply_covariant_varispeed(
+    vocal_mono: torch.Tensor,
+    vocal_target_stereo: torch.Tensor,
+    bgm_stereo: torch.Tensor,
+    mix_target: torch.Tensor,
+    max_semitones: float,
+    target_samples: int = 480_000,
+    rng: torch.Generator | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Applies identical fractional varispeed pitch shift (`±max_semitones`) to a single song window.
+
+    Operates on 1-sample tensors `(N,)`, `(2, N)`, `(2, N)`, `(2, N)` with `N >= target_samples`,
+    returning exact `(target_samples,)` / `(2, target_samples)` slices with zero phase-vocoder
+    artifacts and machine-precision stem linearity.
+    """
+    n_avail = min(
+        vocal_mono.shape[-1],
+        vocal_target_stereo.shape[-1],
+        bgm_stereo.shape[-1],
+        mix_target.shape[-1],
+    )
+    if max_semitones <= 0.0 or n_avail <= target_samples:
+        start = 0
+        if n_avail > target_samples:
+            max_off = n_avail - target_samples
+            start = int(torch.randint(0, max_off + 1, (1,), generator=rng).item())
+        end = start + target_samples
+        return (
+            vocal_mono[start:end],
+            vocal_target_stereo[:, start:end],
+            bgm_stereo[:, start:end],
+            mix_target[:, start:end],
+        )
+
+    u = float(torch.rand((1,), generator=rng).item())
+    semi = (2.0 * u - 1.0) * float(max_semitones)
+    rate = 2.0 ** (semi / 12.0)
+    need = max(64, min(n_avail, int(round(target_samples * rate))))
+    max_start = max(0, n_avail - need)
+    start = int(torch.randint(0, max_start + 1, (1,), generator=rng).item()) if max_start > 0 else 0
+    end = start + need
+
+    stacked = torch.cat(
+        [
+            vocal_mono[start:end].unsqueeze(0),
+            vocal_target_stereo[:, start:end],
+            bgm_stereo[:, start:end],
+            mix_target[:, start:end],
+        ],
+        dim=0,
+    )  # (7, need)
+    resampled = _windowed_sinc_resample_1d(stacked, target_samples)
+    return resampled[0], resampled[1:3], resampled[3:5], resampled[5:7]
+
+
+@torch.no_grad()
+def apply_covariant_varispeed_batch(
+    vocal_mono: torch.Tensor,
+    vocal_target_stereo: torch.Tensor,
+    bgm_stereo: torch.Tensor,
+    mix_target: torch.Tensor,
+    max_semitones: float,
+    target_samples: int = 480_000,
+    half_taps: int = 8,
+    deterministic: bool = False,
+    rng: torch.Generator | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Batched GPU/CPU 16-tap Hann-windowed sinc covariant varispeed supporting `int16` or float inputs.
+
+    Accepts `(B, L)`, `(B, 2, L)`, `(B, 2, L)`, `(B, 2, L)` and returns float32 slices of exact length
+    `target_samples` with identical pitch/rate shift across all 7 channels per batch item.
+    """
+    bsz = vocal_mono.shape[0]
+    l_in = min(
+        vocal_mono.shape[-1],
+        vocal_target_stereo.shape[-1],
+        bgm_stereo.shape[-1],
+        mix_target.shape[-1],
+    )
+    stacked = torch.cat(
+        [
+            vocal_mono[:, :l_in].unsqueeze(1),
+            vocal_target_stereo[:, :, :l_in],
+            bgm_stereo[:, :, :l_in],
+            mix_target[:, :, :l_in],
+        ],
+        dim=1,
+    )  # (B, 7, L)
+    if stacked.dtype == torch.int16:
+        stacked = stacked.to(torch.float32) * (1.0 / 32767.0)
+    else:
+        stacked = stacked.float()
+
+    device = stacked.device
+    if deterministic or max_semitones <= 0.0 or l_in <= target_samples:
+        if l_in < target_samples:
+            out = torch.nn.functional.pad(stacked, (0, target_samples - l_in))
+        elif deterministic or l_in == target_samples:
+            out = stacked[:, :, :target_samples]
+        else:
+            max_off = l_in - target_samples
+            starts = torch.floor(
+                torch.rand((bsz, 1), device=device, dtype=torch.float32, generator=rng) * float(max_off + 1)
+            ).to(torch.long).clamp(0, max_off)
+            idx = starts + torch.arange(target_samples, device=device, dtype=torch.long).unsqueeze(0)
+            out = torch.gather(stacked, dim=2, index=idx.unsqueeze(1).expand(bsz, 7, target_samples))
+        return out[:, 0, :], out[:, 1:3, :], out[:, 3:5, :], out[:, 5:7, :]
+
+    u = torch.rand((bsz,), device=device, dtype=torch.float32, generator=rng)
+    semi = (2.0 * u - 1.0) * float(max_semitones)
+    rate = torch.pow(2.0, semi / 12.0)
+    need = (float(target_samples) * rate).round().clamp(64.0, float(l_in))
+    max_start = (float(l_in) - need).clamp_min(0.0)
+    u_start = torch.rand((bsz,), device=device, dtype=torch.float32, generator=rng)
+    start = torch.floor(u_start * (max_start + 1.0)).clamp(min=0.0)
+
+    ratio = (need - 1.0) / float(max(1, target_samples - 1))  # (B,)
+    ratio_col = ratio.unsqueeze(1)  # (B, 1)
+    cutoff = torch.clamp(1.0 / ratio.clamp_min(1e-6), max=1.0).view(bsz, 1, 1)
+
+    offsets = torch.arange(-half_taps + 1, half_taps + 1, device=device, dtype=torch.long)  # (2K,)
+    offsets_v = offsets.view(1, 1, -1)
+    offsets_f = offsets.to(torch.float32).view(1, 1, -1)
+    two_k = int(offsets.numel())
+
+    out = torch.empty((bsz, 7, target_samples), device=device, dtype=torch.float32)
+    start_i = start.to(torch.long).unsqueeze(1)  # (B, 1)
+    step = 65_536
+    for s0 in range(0, target_samples, step):
+        s1 = min(target_samples, s0 + step)
+        clen = s1 - s0
+        t_grid = torch.arange(s0, s1, device=device, dtype=torch.float32).unsqueeze(0)  # (1, clen)
+        pos_rel = t_grid * ratio_col  # (B, clen)
+        center_rel = torch.floor(pos_rel).to(torch.long)
+        frac = pos_rel - center_rel.to(torch.float32)
+        center = start_i + center_rel
+
+        idx = (center.unsqueeze(-1) + offsets_v).clamp(0, l_in - 1)  # (B, clen, 2K)
+        dt = offsets_f - frac.unsqueeze(-1)  # (B, clen, 2K)
+        sinc = torch.sinc(dt * cutoff)
+        win = 0.5 * (1.0 + torch.cos(math.pi * dt / float(half_taps))) * (dt.abs() <= float(half_taps))
+        w = sinc * win
+        w = w / w.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+
+        idx_flat = idx.reshape(bsz, 1, clen * two_k).expand(bsz, 7, clen * two_k)
+        gathered = torch.gather(stacked, dim=2, index=idx_flat).view(bsz, 7, clen, two_k)
+        out[:, :, s0:s1] = (gathered * w.unsqueeze(1)).sum(dim=-1)
+
+    return out[:, 0, :], out[:, 1:3, :], out[:, 3:5, :], out[:, 5:7, :]

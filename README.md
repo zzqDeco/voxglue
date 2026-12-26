@@ -22,22 +22,24 @@ Instead of generating raw black-box audio waveforms, `VoxGlueNet` predicts bound
   - `bgm_mid_cut_db`: `(B, 500, 8)` in `[0, 4.5] dB` (Mid-only dynamic pocket carving, Side preserved)
   - `global_params`: `(B, 10)` normalized `[0, 1]` (track gains, compressor parameters, ER send, reverb send, RT60, damping ratio)
 
-## Training Profiles (Two Separate Workflows)
+## Training Profiles & Architecture Generations
 
-VoxGlue maintains **two independent model profiles** targeting different upstream vocal pipelines:
+VoxGlue maintains clean branch-managed generations (see [CONTRIBUTING.md](CONTRIBUTING.md)) and independent upstream profiles:
 
-| Profile | Pack ID | Config | Colab Notebook | Drive Output | Intended Upstream Input |
+| Generation / Profile | Pack ID | Architecture | Config | Drive Output | Intended Upstream Input |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **General-Purpose** | `mix-voxglue-v1` | `configs/voxglue_v1.yaml` | `notebooks/VoxGlue_Colab_Train.ipynb` | `VoxGlue/runs/v1/` | Unprocessed / consumer-mic dry vocals (includes room reflection & mic-coloration augmentation) |
-| **DeepFilterNet3-Aligned** | `mix-voxglue-dfnet3-v2` | `configs/voxglue_dfnet3_v2.yaml` | `notebooks/VoxGlue_DFNet3_Colab_Train.ipynb` | `VoxGlue/runs/dfnet3_v2/` | Vocals pre-cleaned by `48 kHz DeepFilterNet3` (exact `libDF` Vorbis STFT + DFNet3 preprocessing, zero synthetic 350 ms room tail, gain-covariant `±2.5 dB` joint scaling, deterministic seeded validation, smoother `0.15` automation penalty) |
+| **v1 General Baseline** | `mix-voxglue-v1` | `1.76M` single-head (`200d` + optional `V_ref` FiLM) | `configs/voxglue_v1.yaml` | `VoxGlue/runs/v1/` | Unprocessed / consumer-mic dry vocals (`MUSDB18`) |
+| **v2 DFNet3 Baseline** | `mix-voxglue-dfnet3-v2` | `1.76M` single-head + gain-covariant scaling | `configs/voxglue_dfnet3_v2.yaml` | `VoxGlue/runs/dfnet3_v2/` | Post-`48 kHz DeepFilterNet3` vocals (`MUSDB18`) |
+| **v3 Base MoE (DFNet3)** | `mix-voxglue-dfnet3-v3` | **`~9.0M` `134d` 2D-TF Trunk + `M=4` Deep Soft-EM MoE** | `configs/voxglue_v3_dfnet3.yaml` | `VoxGlue/runs/dfnet3_v3/` | Post-`48 kHz DeepFilterNet3` vocals (Path-1 lossless + Path-2 RoFormer open corpus) |
+| **v3 Base MoE (General)** | `mix-voxglue-v3` | **`~9.0M` `134d` 2D-TF Trunk + `M=4` Deep Soft-EM MoE** | `configs/voxglue_v3_general.yaml` | `VoxGlue/runs/general_v3/` | General consumer-mic dry vocals (Path-1 + Path-2 open corpus) |
 
 ## Training on Google Colab (Recommended)
 
-Open `notebooks/VoxGlue_Colab_Train.ipynb` (general baseline) or `notebooks/VoxGlue_DFNet3_Colab_Train.ipynb` (DeepFilterNet3-aligned) in Google Colab with a GPU runtime (T4 / L4 / A100). Each notebook:
+Open `notebooks/VoxGlue_v3_Colab_Pipeline.ipynb` (recommended `v3` parallel open-corpus factory + Soft-EM MoE), `notebooks/VoxGlue_DFNet3_Colab_Train.ipynb`, or `notebooks/VoxGlue_Colab_Train.ipynb` in Google Colab with a GPU runtime (T4 / L4 / A100):
 
-1. Mounts Google Drive and unpacks the source tarball (`voxglue-src-v7.tar.gz`) into its own isolated `/content/` directory.
-2. Reuses or downloads open-access `MUSDB18` (`4.68 GB` from Zenodo `1117372`) onto Colab's local NVMe disk and decodes `48 kHz` stems via `ffmpeg`. For the `dfnet3` profile, `voxglue.run_dfnet3_job` additionally downloads & SHA-256-verifies `DeepFilterNet3.zip` (`MIT OR Apache-2.0`) and synthesizes `vocals_dfnet3.wav` on CPU without interfering with an active `v1` GPU job.
-3. Trains with CUDA AMP and syncs `best.pt`, `latest.pt`, `history.json`, `previews/*.wav`, and the exported ONNX pack (`model.onnx`, `voxglue_config.json`, `model-manifest.json`) to its dedicated Google Drive run folder.
+1. Mounts Google Drive and unpacks the source tarball (`voxglue-src-v9.tar.gz`) into an isolated `/content/` directory.
+2. For `v3`, `voxglue.run_v3_pipeline` runs 4 concurrent download/decode threads (`MUSDB18-HQ` lossless + `AlbumDB 2026` + `MTG-Jamendo` vocal subset + `FMA Medium`) feeding GPU `Mel-Band-RoFormer` (`11.44 dB SDR`) + GPU `DeepFilterNet3` into resumable `int16` active-window shards (`MyDrive/VoxGlue/corpus_v3/`).
+3. Trains two-stage Soft-EM MoE (Stage 1 joint `true_stem + pseudo_stem` with dynamic pseudo `vocal_stft` masking + Stage 2 pure lossless `true_stem` polish) and syncs `best.pt`, `history.json`, `previews/*.wav`, and the exported Top-1 ONNX pack (`model.onnx`, `voxglue_config.json`, `model-manifest.json`) to Google Drive.
 
 ## Export & Validation
 

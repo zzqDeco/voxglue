@@ -27,6 +27,7 @@ coreai = ["coreai-core", "coreai-torch"]
 [project.scripts]
 voxglue-train = "voxglue.train:main"
 voxglue-export = "voxglue.export:main"
+voxglue-eval = "voxglue.benchmark:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

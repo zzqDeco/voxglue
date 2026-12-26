@@ -13,20 +13,24 @@ import torch
 
 from voxglue.config import VoxGlueConfig
 from voxglue.datasets import CachedTrack, TrackEntry, VoxGlueMultitrackDataset, compute_active_starts
-from voxglue.degradation import DryVocalDegrader, apply_covariant_gain_aug
+from voxglue.degradation import DryVocalDegrader, apply_covariant_gain_aug, apply_covariant_varispeed
 from voxglue.dfnet3_enhancer import (
     DF3_FFT_SIZE,
     build_vorbis_window,
     extract_df3_features,
+    extract_df3_features_batch,
     simulate_pre_dfnet3_capture,
+    simulate_pre_dfnet3_capture_batch,
     vorbis_istft_synthesize,
+    vorbis_istft_synthesize_batch,
     vorbis_stft_analyze,
+    vorbis_stft_analyze_batch,
 )
 from voxglue.dsp import DiffVoxConsole
 from voxglue.export import export_pack
 from voxglue.features import VoxGlueFeatureExtractor
 from voxglue.losses import MultiResolutionSTFTLoss, VoxGlueLoss
-from voxglue.model import VoxGlueNet
+from voxglue.model import VoxGlueNet, build_voxglue_model
 
 
 def test_feature_extractor_shapes_and_ref_mask() -> None:
@@ -218,10 +222,23 @@ def test_dfnet3_vorbis_roundtrip_and_profile_config() -> None:
     assert feat_spec.shape == (1, 2, spec.shape[0] + 6, 96)
     assert torch.isfinite(feat_erb).all() and torch.isfinite(feat_spec).all()
 
-    # Pre-DFNet3 capture simulation finite & bounded
+    # Batched vectorized STFT / parallel EMA feature extractor / iSTFT exact equivalence (< 1e-5)
+    sig_b = torch.stack([sig, torch.randn(48_000) * 0.18], dim=0)
+    spec_b = vorbis_stft_analyze_batch(sig_b, window)
+    assert float((spec_b[0] - spec).abs().max().item()) < 1e-6
+    fe_b, fs_b = extract_df3_features_batch(spec_b)
+    assert float((fe_b[0:1] - feat_erb).abs().max().item()) < 1e-5
+    assert float((fs_b[0:1] - feat_spec).abs().max().item()) < 1e-5
+    recon_b = vorbis_istft_synthesize_batch(spec_b, window, sig_b.shape[-1])
+    assert float((sig_b - recon_b).abs().max().item()) < 1e-5
+
+    # Pre-DFNet3 capture simulation (single & batched) finite & bounded
     bgm = torch.randn(48_000) * 0.15
     cap = simulate_pre_dfnet3_capture(sig, bgm, 48_000, seed=1234)
     assert cap.shape == sig.shape and torch.isfinite(cap).all() and float(cap.abs().max()) <= 0.99
+    bgm_b = torch.stack([bgm, torch.randn(48_000) * 0.12], dim=0)
+    cap_b = simulate_pre_dfnet3_capture_batch(sig_b, bgm_b, 48_000, seeds=[1234, 5678])
+    assert cap_b.shape == sig_b.shape and torch.isfinite(cap_b).all() and float(cap_b.abs().max()) <= 0.99
 
     # Atomic WAV write to .tmp suffix requires explicit format="WAV" (run when soundfile is installed)
     try:
@@ -324,6 +341,877 @@ def test_covariant_gain_aug_and_dfnet3_v2_config() -> None:
             assert res.returncode == 0, f"Singee manifest check failed: {res.stdout}\n{res.stderr}"
 
 
+def test_v3_shard_dataset_and_yaml_configs() -> None:
+    from voxglue.corpus_v3 import VoxGlueV3ShardDataset, _float_to_i16
+    from voxglue.roformer_separator import compute_vocal_quality_ratio
+
+    # Verify vocal quality gate accepts genuine singing and rejects silent/instrumental tracks
+    sr = 48_000
+    n_test = sr * 16
+    t_grid = torch.arange(n_test, dtype=torch.float32) / float(sr)
+    sing = (0.12 * torch.sin(2.0 * 3.14159 * 440.0 * t_grid)).unsqueeze(0).expand(2, -1)
+    bgm = torch.randn(2, n_test) * 0.08
+    assert compute_vocal_quality_ratio(sing, sing + bgm, sr=sr) > 0.9
+    assert compute_vocal_quality_ratio(torch.zeros_like(sing), bgm, sr=sr) == 0.0
+
+    # Verify int16 shard serialization + true/pseudo filtering + varispeed slicing
+    n_win = 57_600  # 1.2s compact window
+    n_out = 48_000  # 1.0s slice
+    v_clean = torch.randn(2, n_win) * 0.1
+    v_df3 = torch.randn(n_win) * 0.1
+    b_st = torch.randn(2, n_win) * 0.1
+    m_st = v_clean + b_st
+    windows = [
+        {
+            "track_uid": "musdb18hq/train/s1",
+            "is_true_stem": 1,
+            "mix_i16": _float_to_i16(m_st),
+            "bgm_i16": _float_to_i16(b_st),
+            "voc_clean_i16": _float_to_i16(v_clean),
+            "voc_df3_i16": _float_to_i16(v_df3),
+        },
+        {
+            "track_uid": "jamendo/999999",
+            "is_true_stem": 0,
+            "mix_i16": _float_to_i16(m_st),
+            "bgm_i16": _float_to_i16(b_st),
+            "voc_clean_i16": _float_to_i16(v_clean[:1]),
+            "voc_df3_i16": _float_to_i16(v_df3),
+        },
+    ]
+    with tempfile.TemporaryDirectory(prefix="voxglue-shard-test-") as tmp:
+        sp = Path(tmp) / "shard_0000.pt"
+        torch.save({"windows": windows, "shard_idx": 0}, sp)
+        ds_all = VoxGlueV3ShardDataset(
+            [sp], vocal_profile="dfnet3", target_samples=n_out, varispeed_semitones=1.5
+        )
+        assert len(ds_all) == 2
+        s0 = ds_all[0]
+        assert s0["vocal_mono"].shape == (n_out,) and s0["mix_stereo"].shape == (2, n_out)
+        assert float(s0["is_true_stem"].item()) == 1.0
+        assert float(ds_all[1]["is_true_stem"].item()) == 0.0
+
+        ds_true = VoxGlueV3ShardDataset(
+            [sp], vocal_profile="general", target_samples=n_out, true_stem_only=True, deterministic=True
+        )
+        assert len(ds_true) == 1 and float(ds_true[0]["is_true_stem"].item()) == 1.0
+
+    # Verify both v3 YAML configs parse cleanly and instantiate ~8.5M-9.1M MoE models
+    root = Path(__file__).resolve().parents[1]
+    for fname, expected_id, expected_prof in (
+        ("voxglue_v3_dfnet3.yaml", "mix-voxglue-dfnet3-v3", "dfnet3"),
+        ("voxglue_v3_general.yaml", "mix-voxglue-v3", "general"),
+    ):
+        cfg = VoxGlueConfig.from_yaml(root / "configs" / fname)
+        assert cfg.pack_id == expected_id
+        assert cfg.model.arch == "v3_moe"
+        assert cfg.audio.use_ref_stream is False
+        assert cfg.audio.total_feat_dim == 134
+        assert cfg.training.vocal_profile == expected_prof
+        assert cfg.training.varispeed_semitones == 1.5
+        assert cfg.training.stage2_true_stem_epochs == 6
+
+
+def test_v3_moe_8m_params_soft_em_and_onnx_export() -> None:
+    cfg = VoxGlueConfig(
+        pack_id="mix-voxglue-dfnet3-v3",
+        version="0.3.0",
+    )
+    cfg.audio.use_ref_stream = False
+    cfg.model.arch = "v3_moe"
+    cfg.model.d_model = 256
+    cfg.model.n_heads = 8
+    cfg.model.n_blocks = 5
+    cfg.model.ffn_mult = 4
+    cfg.model.num_experts = 4
+    cfg.model.conv2d_channels = 32
+    cfg.training.vocal_profile = "dfnet3"
+
+    assert cfg.audio.total_feat_dim == 134
+    model = build_voxglue_model(cfg)
+    n_params = sum(p.numel() for p in model.parameters())
+    assert 8_000_000 <= n_params <= 9_200_000, f"Expected ~8.5M params, got {n_params:,}"
+
+    # Verify covariant windowed-sinc varispeed linearity (mix == bgm + vocal)
+    gen = torch.Generator().manual_seed(42)
+    n_long = 57_600  # 1.2s for fast CPU test
+    n_out = 48_000   # 1.0s
+    v_m = torch.randn(n_long) * 0.1
+    v_s = torch.stack([v_m, v_m * 0.9], dim=0)
+    b_s = torch.randn(2, n_long) * 0.1
+    m_s = v_s + b_s
+    v_mr, v_sr, b_sr, m_sr = apply_covariant_varispeed(
+        v_m, v_s, b_s, m_s, max_semitones=1.5, target_samples=n_out, rng=gen
+    )
+    assert v_mr.shape == (n_out,) and m_sr.shape == (2, n_out)
+    assert torch.allclose(m_sr, v_sr + b_sr, atol=1e-5)
+
+    # Compact 1.0s forward + SoftEMMoELoss backward with mixed true_stem / pseudo_stem mask
+    cfg_small = VoxGlueConfig.from_dict(cfg.to_dict())
+    cfg_small.audio.window_frames = 50
+    cfg_small.audio.vocal_eq_pool_factor = 10
+    extractor = VoxGlueFeatureExtractor(cfg_small.audio)
+    model_small = build_voxglue_model(cfg_small)
+    console = DiffVoxConsole(cfg_small, reverb_ir_sec=0.35)
+    criterion = VoxGlueLoss(cfg_small.training.loss_weights, sample_rate_hz=cfg_small.audio.sample_rate_hz)
+
+    n_samples = cfg_small.audio.window_samples
+    vocal_dry = torch.randn(2, n_samples) * 0.06
+    bgm_stereo = torch.randn(2, 2, n_samples) * 0.06
+    mix_target = (bgm_stereo + vocal_dry.unsqueeze(1) * 1.1).clamp(-0.9, 0.9)
+    feat = extractor.extract(vocal_dry, bgm_stereo)
+    assert feat.shape == (2, 50, 134)
+
+    pi, r_all, e_all, c_all, g_all = model_small.forward_all_experts(feat)
+    assert pi.shape == (2, 4) and r_all.shape == (2, 4, 50, 1) and e_all.shape == (2, 4, 5, 12)
+    loss, metrics = criterion.forward_moe(
+        console,
+        vocal_dry,
+        bgm_stereo,
+        mix_target,
+        vocal_dry,
+        pi,
+        r_all,
+        e_all,
+        c_all,
+        g_all,
+        is_true_stem=torch.tensor([1.0, 0.0]),
+        tau=0.35,
+        balance_weight=0.03,
+        min_resp=0.03,
+        use_checkpoint=True,
+    )
+    assert torch.isfinite(loss), f"Non-finite MoE loss: {metrics}"
+    assert len(metrics["expert_resp"]) == 4
+    loss.backward()
+    router_grad = sum(
+        1 for p in model_small.router.parameters() if p.grad is not None and p.grad.abs().sum() > 0
+    )
+    assert router_grad > 0, "Router received zero gradients"
+    for idx, exp in enumerate(model_small.experts):
+        eg = sum(1 for p in exp.parameters() if p.grad is not None and p.grad.abs().sum() > 0)
+        assert eg > 5, f"Expert {idx} received too few gradients: {eg}"
+
+    # Full 500-frame Top-1 branchless ONNX opset-17 export + Singee manifest check
+    with tempfile.TemporaryDirectory(prefix="voxglue-v3-onnx-") as tmp:
+        pack_dir = export_pack(model, cfg, out_dir=tmp, fmt="onnx")
+        runtime_cfg = json.loads((pack_dir / "voxglue_config.json").read_text(encoding="utf-8"))
+        assert runtime_cfg["arch"] == "v3_moe"
+        assert runtime_cfg["useRefStream"] is False
+        assert runtime_cfg["numExperts"] == 4
+        assert runtime_cfg["inputShape"] == [1, 500, 134]
+        manifest_path = pack_dir / "model-manifest.json"
+        singee_manifest_cli = Path("/Users/zhaoziqian/singee/ops/manifest.py")
+        if singee_manifest_cli.is_file():
+            res = subprocess.run(
+                [sys.executable, str(singee_manifest_cli), "verify-model-manifest", "--manifest", str(manifest_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert res.returncode == 0, f"Singee manifest check failed: {res.stdout}\n{res.stderr}"
+
+
+def test_v3_shard_dataset_and_yaml_configs() -> None:
+    from voxglue.corpus_v3 import VoxGlueV3ShardDataset, _float_to_i16
+    from voxglue.roformer_separator import compute_vocal_quality_ratio
+
+    # Verify vocal quality gate accepts genuine singing and rejects silent/instrumental tracks
+    sr = 48_000
+    n_test = sr * 16
+    t_grid = torch.arange(n_test, dtype=torch.float32) / float(sr)
+    sing = (0.12 * torch.sin(2.0 * 3.14159 * 440.0 * t_grid)).unsqueeze(0).expand(2, -1)
+    bgm = torch.randn(2, n_test) * 0.08
+    assert compute_vocal_quality_ratio(sing, sing + bgm, sr=sr) > 0.9
+    assert compute_vocal_quality_ratio(torch.zeros_like(sing), bgm, sr=sr) == 0.0
+
+    # Verify int16 shard serialization + true/pseudo filtering + varispeed slicing
+    n_win = 57_600  # 1.2s compact window
+    n_out = 48_000  # 1.0s slice
+    v_clean = torch.randn(2, n_win) * 0.1
+    v_df3 = torch.randn(n_win) * 0.1
+    b_st = torch.randn(2, n_win) * 0.1
+    m_st = v_clean + b_st
+    windows = [
+        {
+            "track_uid": "musdb18hq/train/s1",
+            "is_true_stem": 1,
+            "mix_i16": _float_to_i16(m_st),
+            "bgm_i16": _float_to_i16(b_st),
+            "voc_clean_i16": _float_to_i16(v_clean),
+            "voc_df3_i16": _float_to_i16(v_df3),
+        },
+        {
+            "track_uid": "jamendo/999999",
+            "is_true_stem": 0,
+            "mix_i16": _float_to_i16(m_st),
+            "bgm_i16": _float_to_i16(b_st),
+            "voc_clean_i16": _float_to_i16(v_clean[:1]),
+            "voc_df3_i16": _float_to_i16(v_df3),
+        },
+    ]
+    with tempfile.TemporaryDirectory(prefix="voxglue-shard-test-") as tmp:
+        sp = Path(tmp) / "shard_0000.pt"
+        torch.save({"windows": windows, "shard_idx": 0}, sp)
+        ds_all = VoxGlueV3ShardDataset(
+            [sp], vocal_profile="dfnet3", target_samples=n_out, varispeed_semitones=1.5
+        )
+        assert len(ds_all) == 2
+        s0 = ds_all[0]
+        assert s0["vocal_mono"].shape == (n_out,) and s0["mix_stereo"].shape == (2, n_out)
+        assert float(s0["is_true_stem"].item()) == 1.0
+        assert float(ds_all[1]["is_true_stem"].item()) == 0.0
+
+        ds_true = VoxGlueV3ShardDataset(
+            [sp], vocal_profile="general", target_samples=n_out, true_stem_only=True, deterministic=True
+        )
+        assert len(ds_true) == 1 and float(ds_true[0]["is_true_stem"].item()) == 1.0
+
+    # Verify both v3 YAML configs parse cleanly and instantiate ~8.5M-9.1M MoE models
+    root = Path(__file__).resolve().parents[1]
+    for fname, expected_id, expected_prof in (
+        ("voxglue_v3_dfnet3.yaml", "mix-voxglue-dfnet3-v3", "dfnet3"),
+        ("voxglue_v3_general.yaml", "mix-voxglue-v3", "general"),
+    ):
+        cfg = VoxGlueConfig.from_yaml(root / "configs" / fname)
+        assert cfg.pack_id == expected_id
+        assert cfg.model.arch == "v3_moe"
+        assert cfg.audio.use_ref_stream is False
+        assert cfg.audio.total_feat_dim == 134
+        assert cfg.training.vocal_profile == expected_prof
+        assert cfg.training.varispeed_semitones == 1.5
+        assert cfg.training.stage2_true_stem_epochs == 6
+
+
+def test_roformer_two_window_prescreen_reuse_and_early_reject() -> None:
+    from voxglue.roformer_separator import ROFORMER_SR, TARGET_SR, RoFormerVocalSeparator
+
+    class _DummyModel(torch.nn.Module):
+        def __init__(self, gain: float) -> None:
+            super().__init__()
+            self.gain = gain
+            self.batch_sizes: list[int] = []
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            self.batch_sizes.append(int(x.shape[0]))
+            return x * self.gain
+
+    class _IdentityResampler(torch.nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    def _make_sep(gain: float) -> tuple[RoFormerVocalSeparator, _DummyModel]:
+        sep = RoFormerVocalSeparator.__new__(RoFormerVocalSeparator)
+        sep.chunk_size = ROFORMER_SR * 8  # 8s chunk so 2 probe windows cover 16s (>=15s gate)
+        sep.hop_size = sep.chunk_size // 2
+        sep.device = torch.device("cpu")
+        sep.window_batch_size = 4
+        sep.amp_dtype = torch.float32
+        sep.ola_win = torch.hann_window(sep.chunk_size, dtype=torch.float32)
+        sep._resampler_44k_to_48k = _IdentityResampler()
+        dummy = _DummyModel(gain=gain)
+        sep.model = dummy
+        return sep, dummy
+
+    # ~36s track => padded length yields >= 10 windows
+    n_samples = ROFORMER_SR * 36
+    t = torch.arange(n_samples, dtype=torch.float32) / float(ROFORMER_SR)
+    mix_44k = (0.15 * torch.sin(2.0 * 3.14159265 * 440.0 * t)).unsqueeze(0).expand(2, -1).contiguous()
+
+    # 1. Instrumental / silent vocal track: early-rejects after exactly 1 call of 2 windows
+    sep_inst, dummy_inst = _make_sep(gain=0.0)
+    voc_e, bgm_e, mix_e, ratio_e = sep_inst.separate_44k_to_48k(mix_44k, fast_vocal_prescreen=True)
+    assert ratio_e == -1.0
+    assert voc_e.shape == (2, 0) and bgm_e.shape == (2, 0) and mix_e.shape == (2, 0)
+    assert dummy_inst.batch_sizes == [2], f"Expected single 2-window probe, got {dummy_inst.batch_sizes}"
+
+    # 2. Active vocal track: reuses probe windows (zero extra windows) & matches baseline bit-closely
+    sep_base, dummy_base = _make_sep(gain=0.5)
+    voc_b, bgm_b, mix_b, ratio_b = sep_base.separate_44k_to_48k(mix_44k, fast_vocal_prescreen=False)
+
+    sep_fast, dummy_fast = _make_sep(gain=0.5)
+    voc_f, bgm_f, mix_f, ratio_f = sep_fast.separate_44k_to_48k(mix_44k, fast_vocal_prescreen=True)
+
+    assert dummy_fast.batch_sizes[0] == 2
+    assert sum(dummy_fast.batch_sizes) == sum(dummy_base.batch_sizes), (
+        f"Expected zero extra windows: fast={dummy_fast.batch_sizes} vs base={dummy_base.batch_sizes}"
+    )
+    assert ratio_f > 0.9 and abs(ratio_f - ratio_b) < 1e-6
+    assert torch.allclose(voc_f, voc_b, atol=1e-5)
+    assert torch.allclose(bgm_f, bgm_b, atol=1e-5)
+    assert torch.allclose(mix_f, mix_b, atol=1e-5)
+
+
+def test_v3_phase2_gpu_varispeed_and_shared_cache() -> None:
+    from voxglue.corpus_v3 import VoxGlueV3ShardDataset, _float_to_i16
+    from voxglue.degradation import _windowed_sinc_resample_1d, apply_covariant_varispeed_batch
+
+    # 1. Exact equivalence vs single-sample _windowed_sinc_resample_1d & stem linearity on int16
+    n_in = 57_600
+    n_out = 48_000
+    v_m = torch.randn(2, n_in) * 0.15
+    v_st = torch.stack([v_m, v_m * 0.9], dim=1)
+    b_st = torch.randn(2, 2, n_in) * 0.15
+    m_st = v_st + b_st
+
+    # Test deterministic full-span resampling equivalence when rate=1.0 -> need==n_out
+    v_i16 = _float_to_i16(v_m)
+    vst_i16 = _float_to_i16(v_st)
+    b_i16 = _float_to_i16(b_st)
+    m_i16 = _float_to_i16(m_st)
+
+    vo, vsto, bo, mo = apply_covariant_varispeed_batch(
+        v_i16, vst_i16, b_i16, m_i16, max_semitones=1.5, target_samples=n_out, deterministic=False
+    )
+    assert vo.shape == (2, n_out) and vsto.shape == (2, 2, n_out) and bo.shape == (2, 2, n_out) and mo.shape == (2, 2, n_out)
+    assert vo.dtype == torch.float32
+    assert torch.allclose(vsto + bo, mo, atol=2e-4), f"Stem linearity drift: {(vsto + bo - mo).abs().max()}"
+
+    # Deterministic slice equivalence
+    vd, vstd, bd, md = apply_covariant_varispeed_batch(
+        v_i16, vst_i16, b_i16, m_i16, max_semitones=0.0, target_samples=n_out, deterministic=True
+    )
+    assert torch.allclose(vd, v_i16[:, :n_out].float() / 32767.0, atol=1e-6)
+    assert torch.allclose(md, m_i16[:, :, :n_out].float() / 32767.0, atol=1e-6)
+
+    # Verify single-item batched sinc matches _windowed_sinc_resample_1d closely on interior samples
+    gen = torch.Generator().manual_seed(777)
+    u = torch.rand((1,), dtype=torch.float32, generator=gen)
+    semi = (2.0 * u - 1.0) * 1.5
+    rate = torch.pow(2.0, semi / 12.0)
+    need_t = (float(n_out) * rate).round().clamp(64.0, float(n_in))
+    max_st = (float(n_in) - need_t).clamp_min(0.0)
+    u_st = torch.rand((1,), dtype=torch.float32, generator=gen)
+    st = int(torch.floor(u_st * (max_st + 1.0)).item())
+    need = int(need_t.item())
+    ref_stack = torch.cat([v_m[:1, st : st + need], v_st[0, :, st : st + need], b_st[0, :, st : st + need], m_st[0, :, st : st + need]], dim=0)
+    ref_res = _windowed_sinc_resample_1d(ref_stack, n_out)
+
+    gen2 = torch.Generator().manual_seed(777)
+    vb, vstb, bb, mb = apply_covariant_varispeed_batch(
+        v_m[:1], v_st[:1], b_st[:1], m_st[:1], max_semitones=1.5, target_samples=n_out, deterministic=False, rng=gen2
+    )
+    assert torch.allclose(vb[0, 16:-16], ref_res[0, 16:-16], atol=1e-5)
+    assert torch.allclose(mb[0, :, 16:-16], ref_res[5:7, 16:-16], atol=1e-5)
+
+    # 2. Shared RAM cache (parent_dataset) + defer_varispeed_to_device=True returning int16
+    windows = [
+        {
+            "track_uid": "musdb18hq/train/s1",
+            "is_true_stem": 1,
+            "mix_i16": m_i16[0],
+            "bgm_i16": b_i16[0],
+            "voc_clean_i16": vst_i16[0],
+            "voc_df3_i16": v_i16[0],
+        },
+        {
+            "track_uid": "jamendo/999999",
+            "is_true_stem": 0,
+            "mix_i16": m_i16[1],
+            "bgm_i16": b_i16[1],
+            "voc_clean_i16": vst_i16[1, :1],
+            "voc_df3_i16": v_i16[1],
+        },
+    ]
+    with tempfile.TemporaryDirectory(prefix="voxglue-shard-v16-") as tmp:
+        sps = []
+        for idx in range(4):
+            sp = Path(tmp) / f"shard_{idx:04d}.pt"
+            torch.save({"windows": windows, "shard_idx": idx}, sp)
+            sps.append(sp)
+        ds1 = VoxGlueV3ShardDataset(
+            sps, vocal_profile="dfnet3", target_samples=n_out, varispeed_semitones=1.5,
+            max_cached_shards=4, defer_varispeed_to_device=True,
+        )
+        ds2 = VoxGlueV3ShardDataset(
+            sps, vocal_profile="dfnet3", target_samples=n_out, varispeed_semitones=1.5,
+            true_stem_only=True, max_cached_shards=4, defer_varispeed_to_device=True, parent_dataset=ds1,
+        )
+        assert ds2._cache is ds1._cache
+        assert len(ds1) == 8 and len(ds2) == 4
+        item0, item1 = ds1[0], ds1[1]
+        assert item0["vocal_mono"].dtype == torch.int16 and item0["vocal_stereo"].shape == (2, n_in)
+        assert item1["vocal_stereo"].shape == (2, n_in)
+
+    # 3. Single-pass validation top-1 selection matches model(features) bit-for-bit
+    cfg = VoxGlueConfig()
+    cfg.model.arch = "v3_moe"
+    cfg.model.d_model = 64
+    cfg.model.n_heads = 4
+    cfg.model.n_blocks = 2
+    cfg.model.conv2d_channels = 8
+    cfg.audio.use_ref_stream = False
+    m = build_voxglue_model(cfg).eval()
+    feat = torch.randn(3, 100, cfg.audio.total_feat_dim)
+    with torch.no_grad():
+        pi, r_all, e_all, c_all, g_all = m.forward_all_experts(feat)
+        top1 = torch.argmax(pi, dim=-1)
+        b_idx = torch.arange(pi.shape[0])
+        r0, e0, c0, g0 = m(feat)
+        assert torch.allclose(r_all[b_idx, top1], r0, atol=1e-6)
+        assert torch.allclose(e_all[b_idx, top1], e0, atol=1e-6)
+        assert torch.allclose(c_all[b_idx, top1], c0, atol=1e-6)
+        assert torch.allclose(g_all[b_idx, top1], g0, atol=1e-6)
+
+
+def test_v3_1_zero_mean_rider_mid_mask_and_spatial_gate() -> None:
+    from voxglue.degradation import apply_bgm_mid_masking_aug
+
+    # 1. Zero-mean DC-decoupled rider_db bounds + ONNX opset-17 export & Singee manifest check
+    cfg = VoxGlueConfig.from_yaml(Path(__file__).resolve().parents[1] / "configs" / "voxglue_v3_dfnet3.yaml")
+    assert cfg.version == "0.3.0"
+    assert cfg.training.bgm_gain_min_db is None
+    assert cfg.training.bgm_mid_mask_aug_db == 0.0
+    assert cfg.training.gate_pseudo_spatial is False
+
+    model = build_voxglue_model(cfg).eval()
+    # Test asymmetric bursty input AND extreme constant-logit saturation cheat (+25 bias)
+    x_asym = torch.zeros(2, cfg.audio.window_frames, cfg.audio.total_feat_dim)
+    x_asym[0, :50, :] = -10.0
+    x_asym[0, 50:, :] = 5.0
+    x_asym[1, :, :] = 3.0
+    with torch.no_grad():
+        _, r_all, _, _, _ = model.forward_all_experts(x_asym)
+        r_top, _, _, _ = model(x_asym)
+    assert r_all.mean(dim=2).abs().max() < 1e-5, f"Non-zero rider DC mean: {r_all.mean(dim=2)}"
+    assert r_top.mean(dim=1).abs().max() < 1e-5
+    assert r_all.abs().max() <= cfg.model.rider_max_db + 1e-5
+
+    # Verify constant huge logit bias (+25) cannot rail-saturate rider_db to +6 dB (must stay 0.0 dB)
+    exp0 = model.experts[0]
+    orig_w = exp0.rider_head[-1].weight.detach().clone()
+    orig_b = exp0.rider_head[-1].bias.detach().clone()
+    try:
+        with torch.no_grad():
+            exp0.rider_head[-1].weight.zero_()
+            exp0.rider_head[-1].bias.fill_(25.0)
+            r_sat, _, _, _ = exp0(torch.randn(2, 100, cfg.model.d_model))
+        assert r_sat.abs().max() < 1e-6, f"Constant-logit bias leaked into rider_db: {r_sat.abs().max()}"
+    finally:
+        with torch.no_grad():
+            exp0.rider_head[-1].weight.copy_(orig_w)
+            exp0.rider_head[-1].bias.copy_(orig_b)
+
+    with tempfile.TemporaryDirectory(prefix="voxglue-v31-onnx-") as tmp:
+        pack_dir = export_pack(model, cfg, out_dir=tmp, fmt="onnx")
+        manifest_path = pack_dir / "model-manifest.json"
+        singee_manifest_cli = Path("/Users/zhaoziqian/singee/ops/manifest.py")
+        if singee_manifest_cli.is_file():
+            res = subprocess.run(
+                [sys.executable, str(singee_manifest_cli), "verify-model-manifest", "--manifest", str(manifest_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert res.returncode == 0, f"Singee manifest check failed: {res.stdout}\n{res.stderr}"
+
+    # 2. Asymmetric covariant gain aug linearity & vocal-gated minimum-phase Mid-masking aug
+    cfg_small = VoxGlueConfig.from_dict(cfg.to_dict())
+    cfg_small.audio.window_frames = 50
+    cfg_small.audio.vocal_eq_pool_factor = 10
+    cfg_small.model.d_model = 64
+    cfg_small.model.n_heads = 4
+    cfg_small.model.n_blocks = 2
+    cfg_small.model.conv2d_channels = 8
+    console = DiffVoxConsole(cfg_small, reverb_ir_sec=0.35).eval()
+
+    n_samples = cfg_small.audio.window_samples
+    torch.manual_seed(99)
+    bgm = torch.randn(2, 2, n_samples) * 0.08
+    voc_t = torch.randn(2, 2, n_samples) * 0.06
+    mix_t = bgm + voc_t
+    bgm_g, voc_g, mix_g = apply_covariant_gain_aug(bgm, voc_t, mix_t, span_db=2.5, min_db=-6.5)
+    assert torch.allclose(mix_g, bgm_g + voc_g, atol=1e-5)
+
+    # Item 0: pure silence vocal -> bgm untouched; Item 1: active vocal in second half -> Mid boosted, Side untouched
+    voc_mask_test = torch.zeros(2, n_samples)
+    voc_mask_test[1, n_samples // 2 :] = torch.randn(n_samples - n_samples // 2) * 0.15
+    bgm_aug = apply_bgm_mid_masking_aug(bgm, voc_mask_test, console, max_boost_db=2.4, prob=1.0)
+    side_in = 0.5 * (bgm[:, 0] - bgm[:, 1])
+    side_out = 0.5 * (bgm_aug[:, 0] - bgm_aug[:, 1])
+    assert torch.allclose(side_in, side_out, atol=1e-5), "Mid-masking aug altered Side channel"
+    assert torch.allclose(bgm[0], bgm_aug[0], atol=1e-4), "Pure silence vocal altered BGM"
+    mid_in_active = 0.5 * (bgm[1, 0, n_samples // 2 + 4096 :] + bgm[1, 1, n_samples // 2 + 4096 :])
+    mid_out_active = 0.5 * (bgm_aug[1, 0, n_samples // 2 + 4096 :] + bgm_aug[1, 1, n_samples // 2 + 4096 :])
+    assert float(mid_out_active.pow(2).mean()) > float(mid_in_active.pow(2).mean()), "Active Mid was not boosted"
+
+    # 3. Path-2 pseudo-stem spatial send gate blocks false anti-reverb gradient on global_head bias[6:8]
+    m_small = build_voxglue_model(cfg_small).train()
+    extractor = VoxGlueFeatureExtractor(cfg_small.audio)
+    criterion = VoxGlueLoss(cfg_small.training.loss_weights, sample_rate_hz=cfg_small.audio.sample_rate_hz)
+    v_dry = torch.randn(2, n_samples) * 0.06
+    feats = extractor.extract(v_dry, bgm)
+
+    # All pseudo stems -> exact 0.0 gradient on er_send & reverb_send (indices 6, 7)
+    m_small.zero_grad(set_to_none=True)
+    pi, r_all, e_all, c_all, g_all = m_small.forward_all_experts(feats)
+    loss_pseudo, _ = criterion.forward_moe(
+        console, v_dry, bgm, mix_t, voc_t, pi, r_all, e_all, c_all, g_all,
+        is_true_stem=torch.tensor([0.0, 0.0]), tau=0.35, use_checkpoint=False,
+        gate_pseudo_spatial=True,
+    )
+    loss_pseudo.backward()
+    for exp in m_small.experts:
+        g_bias = exp.global_head[-1].bias.grad
+        assert g_bias is not None
+        assert float(g_bias[6:8].abs().max().item()) == 0.0, f"Pseudo stem leaked spatial grad: {g_bias[6:8]}"
+
+    # Mixed true stem -> non-zero finite spatial gradient on er_send & reverb_send
+    m_small.zero_grad(set_to_none=True)
+    pi, r_all, e_all, c_all, g_all = m_small.forward_all_experts(feats)
+    loss_true, _ = criterion.forward_moe(
+        console, v_dry, bgm, mix_t, voc_t, pi, r_all, e_all, c_all, g_all,
+        is_true_stem=torch.tensor([1.0, 0.0]), tau=0.35, use_checkpoint=False,
+        gate_pseudo_spatial=True,
+    )
+    loss_true.backward()
+    max_spatial_grad = max(float(exp.global_head[-1].bias.grad[6:8].abs().max().item()) for exp in m_small.experts)
+    assert max_spatial_grad > 1e-6, f"True stem produced near-zero spatial grad: {max_spatial_grad}"
+
+
+def test_v4_all_seven_issues_closed_loop() -> None:
+    from voxglue.degradation import apply_bgm_mid_masking_aug, apply_covariant_headroom_aug
+    from voxglue.inference import render_full_track
+    from voxglue.losses import StereoSpaceEnvelopeLoss, _automation_smoothness_per_item
+
+    root = Path(__file__).resolve().parents[1]
+    cfg = VoxGlueConfig.from_yaml(root / "configs" / "voxglue_v4_dfnet3.yaml")
+    cfg_gen = VoxGlueConfig.from_yaml(root / "configs" / "voxglue_v4_general.yaml")
+    assert cfg.pack_id == "mix-voxglue-dfnet3-v4" and cfg.version == "0.4.0"
+    assert cfg_gen.pack_id == "mix-voxglue-v4" and cfg_gen.version == "0.4.0"
+    assert cfg.audio.feature_set == "v4" and cfg.audio.total_feat_dim == 171
+    assert cfg.model.arch == "v4_moe" and cfg.model.infer_moe_tau == 0.12 and cfg.model.console_version == 4
+
+    # Issue #1: zero-bias 4-stem headroom scaling + curvature smoothness zero penalty on gentle ramp
+    torch.manual_seed(11)
+    v_m = torch.randn(3, 4096) * 0.25
+    v_s = torch.stack([v_m, v_m], dim=1)
+    b_s = torch.randn(3, 2, 4096) * 0.20
+    m_s = v_s + b_s
+    vm_h, vs_h, bs_h, ms_h = apply_covariant_headroom_aug(v_m, v_s, b_s, m_s, min_db=-4.5, max_db=1.5)
+    assert torch.allclose(ms_h, vs_h + bs_h, atol=1e-5)
+    for i in range(3):
+        rv = float(vm_h[i].abs().mean() / v_m[i].abs().mean())
+        rt = float(vs_h[i].abs().mean() / v_s[i].abs().mean())
+        assert abs(rv - rt) < 1e-5, f"4-stem headroom broke vocal-to-target ratio: {rv} vs {rt}"
+
+    ramp = torch.linspace(-2.0, 2.0, 100).view(1, 100, 1)  # 0.04 dB/frame <= 0.35 dB/frame
+    z_c = torch.zeros(1, 100, 8)
+    z_e = torch.zeros(1, 5, 12)
+    curv_ramp = _automation_smoothness_per_item(ramp, z_c, z_e, curvature=True)
+    assert float(curv_ramp.item()) < 1e-5, f"Smooth ramp penalized by curvature smoothness: {curv_ramp}"
+
+    # Issue #2: StereoSpaceEnvelopeLoss global minimum near true wet reverb (~0.16) vs dry 0.00
+    sr = 48_000
+    n_sp = sr * 2
+    t = torch.arange(n_sp, dtype=torch.float32) / sr
+    v_tone = (0.18 * torch.sin(2.0 * 3.14159265 * 240.0 * t) + 0.09 * torch.sin(2.0 * 3.14159265 * 480.0 * t))
+    v_tone[int(1.2 * sr) :] = 0.0
+    v_tone = v_tone.unsqueeze(0)
+    console_v4 = DiffVoxConsole(cfg, reverb_ir_sec=0.8).eval()
+    gen = torch.Generator().manual_seed(555)
+    ir_l = torch.randn(int(0.8 * sr), generator=gen) * torch.exp(-6.907755 * torch.arange(int(0.8 * sr)) / (sr * 0.7))
+    ir_r = torch.randn(int(0.8 * sr), generator=gen) * torch.exp(-6.907755 * torch.arange(int(0.8 * sr)) / (sr * 0.7))
+    ir_l, ir_r = ir_l / ir_l.norm(), ir_r / ir_r.norm()
+    nc = 1 << (n_sp + ir_l.shape[0] - 1).bit_length()
+    vf = torch.fft.rfft(v_tone, n=nc)
+    wl = torch.fft.irfft(vf * torch.fft.rfft(ir_l, n=nc), n=nc)[:, :n_sp]
+    wr = torch.fft.irfft(vf * torch.fft.rfft(ir_r, n=nc), n=nc)[:, :n_sp]
+    v_wet_tgt = torch.stack([v_tone[0] + 0.16 * wl[0], v_tone[0] + 0.16 * wr[0]], dim=0).unsqueeze(0)
+    sp_loss = StereoSpaceEnvelopeLoss(sr)
+    with torch.no_grad():
+        act0 = torch.zeros(1, n_sp // console_v4.env_hop)
+        l_dry = float(sp_loss(console_v4._apply_space_and_duck(v_tone, act0, torch.tensor([0.0]), torch.tensor([0.0]), torch.tensor([0.7]), torch.tensor([0.8])), v_wet_tgt))
+        l_wet = float(sp_loss(console_v4._apply_space_and_duck(v_tone, act0, torch.tensor([0.0]), torch.tensor([0.16]), torch.tensor([0.7]), torch.tensor([0.8])), v_wet_tgt))
+    assert l_wet < l_dry * 0.5, f"StereoSpaceEnvelopeLoss did not prefer wet reverb: dry={l_dry:.3f}, wet={l_wet:.3f}"
+
+    # Issue #6 & #7.3: v4 bus-glue 0.000 dB idle gain, de-esser attenuates 7 kHz sibilant & spares 300 Hz vowel, 75% OLA identity
+    quiet_st = torch.randn(1, 2, sr) * 0.03  # ~ -30 dBFS (well below -13.5 dBFS threshold)
+    with torch.no_grad():
+        glued_q = console_v4._apply_bus_glue(quiet_st)
+        ratio_db = float(20.0 * torch.log10(glued_q.pow(2).mean().sqrt() / quiet_st.pow(2).mean().sqrt()))
+        assert abs(ratio_db) < 0.01, f"v4 bus glue had non-zero idle gain offset: {ratio_db:+.4f} dB"
+
+        t1 = torch.arange(sr, dtype=torch.float32) / sr
+        sib = (0.12 * torch.sin(2.0 * 3.14159265 * 7000.0 * t1)).unsqueeze(0)
+        vow = (0.12 * torch.sin(2.0 * 3.14159265 * 300.0 * t1)).unsqueeze(0)
+        sib_out = console_v4._apply_deesser(sib)
+        vow_out = console_v4._apply_deesser(vow)
+        sib_att_db = float(20.0 * torch.log10(sib.pow(2).mean().sqrt() / sib_out.pow(2).mean().sqrt()))
+        vow_diff_db = abs(float(20.0 * torch.log10(vow.pow(2).mean().sqrt() / vow_out.pow(2).mean().sqrt())))
+        assert sib_att_db >= 1.5, f"De-esser did not attenuate 7 kHz sibilant: {sib_att_db:.2f} dB"
+        assert vow_diff_db < 0.05, f"De-esser altered 300 Hz vowel: {vow_diff_db:.3f} dB"
+
+        # 75% OLA (hop=512) 0 dB identity reconstruction
+        z_cut = torch.zeros(1, 50, 8)
+        id_out = console_v4._apply_min_phase_band_eq(
+            vow, z_cut, console_v4.bgm_cut_real_basis, console_v4.bgm_cut_imag_basis, hop_length=console_v4.n_fft // 4
+        )
+        assert float((vow - id_out).abs().max()) < 1e-5
+
+    # Issue #7.1 & #7.2: 2-channel aligned Mid/Side 2D frontend + subharmonic F0 beats stronger 2nd harmonic
+    ext_v4 = VoxGlueFeatureExtractor(cfg.audio).eval()
+    # 220 Hz fundamental with 1.4x stronger 440 Hz 2nd harmonic + 660 Hz 3rd harmonic
+    t_f0 = torch.arange(sr, dtype=torch.float32) / sr
+    v_harm = (
+        0.10 * torch.sin(2.0 * 3.14159265 * 220.0 * t_f0)
+        + 0.12 * torch.sin(2.0 * 3.14159265 * 440.0 * t_f0)
+        + 0.08 * torch.sin(2.0 * 3.14159265 * 660.0 * t_f0)
+    ).unsqueeze(0)
+    vp = ext_v4._stft_power(v_harm)
+    f0_norm, v_conf, _ = ext_v4._fast_pitch_voicing_and_sibilance_v4(vp)
+    est_hz = 55.0 * (2.0 ** (float(f0_norm[0, 25, 0] / v_conf[0, 25, 0].clamp_min(1e-4)) * float(torch.log2(torch.tensor(1100.0 / 55.0)))))
+    assert 195.0 <= est_hz <= 250.0, f"Subharmonic F0 misdetected octave: {est_hz:.1f} Hz"
+
+    # Issue #3, #4, #5 & full backward + ONNX opset-17 export + full-track renderer dynamic contrast
+    cfg_small = VoxGlueConfig.from_dict(cfg.to_dict())
+    cfg_small.audio.window_frames = 50
+    cfg_small.audio.overlap_frames = 10
+    cfg_small.audio.vocal_eq_pool_factor = 10
+    cfg_small.model.d_model = 64
+    cfg_small.model.n_heads = 4
+    cfg_small.model.n_blocks = 2
+    cfg_small.model.conv2d_channels = 8
+    m_small = build_voxglue_model(cfg_small).train()
+    assert m_small.b_enc.in_channels == 2
+    c_small = DiffVoxConsole(cfg_small, reverb_ir_sec=0.35)
+    e_small = VoxGlueFeatureExtractor(cfg_small.audio)
+    crit_v4 = VoxGlueLoss(cfg_small.training.loss_weights, sample_rate_hz=sr)
+
+    n_s = cfg_small.audio.window_samples
+    vd = torch.randn(2, n_s) * 0.08
+    bs = torch.randn(2, 2, n_s) * 0.08
+    vs = torch.stack([vd, vd], dim=1)
+    ms = vs + bs
+    bs_aug, cut_tgt = apply_bgm_mid_masking_aug(bs, vd, c_small, max_boost_db=2.6, prob=1.0, return_target=True)
+    assert cut_tgt.shape == (2, 50, 8) and float(cut_tgt.max()) > 0.5
+    feats = e_small.extract(vd, bs_aug)
+    assert feats.shape == (2, 50, 171)
+    pi, r_all, e_all, c_all, g_all = m_small.forward_all_experts(feats)
+    loss_v4, _ = crit_v4.forward_moe(
+        c_small, vd, bs_aug, ms, vs, pi, r_all, e_all, c_all, g_all,
+        is_true_stem=torch.tensor([1.0, 0.0]), bgm_cut_target_db=cut_tgt, tau=0.35, use_checkpoint=False,
+    )
+    assert torch.isfinite(loss_v4)
+    loss_v4.backward()
+
+    # Issue #5: render_full_track preserves >= 8 dB verse (-28 dBFS) vs chorus (-14 dBFS) dynamic contrast
+    m_small.eval()
+    n_song = int(2.6 * sr)  # 2.6s -> 3 overlapping 1.0s windows (0.8s hop)
+    v_song = torch.zeros(n_song)
+    t_seg = torch.arange(int(1.0 * sr), dtype=torch.float32) / sr
+    wave = torch.sin(2.0 * 3.14159265 * 300.0 * t_seg)
+    v_song[: int(1.0 * sr)] = wave * 0.04   # quiet verse (~ -31 dBFS)
+    v_song[int(1.4 * sr) : int(2.4 * sr)] = wave * 0.25  # loud chorus (+15.9 dB hotter)
+    b_song = torch.randn(2, n_song) * 0.05
+    rendered = render_full_track(m_small, e_small, c_small, v_song, b_song, cfg_small, lock_global_params=True)
+    vw_full = rendered["vocal_wet_stereo"]
+    assert vw_full.shape == (2, n_song) and torch.isfinite(vw_full).all()
+    ver_out_db = float(20.0 * torch.log10(vw_full[:, int(0.1 * sr) : int(0.9 * sr)].pow(2).mean().sqrt() + 1e-8))
+    cho_out_db = float(20.0 * torch.log10(vw_full[:, int(1.5 * sr) : int(2.3 * sr)].pow(2).mean().sqrt() + 1e-8))
+    assert (cho_out_db - ver_out_db) >= 8.0, f"Verse/chorus contrast collapsed: {cho_out_db - ver_out_db:.2f} dB"
+
+    # Full 500-frame v4_moe ONNX opset-17 export + smooth infer_moe_tau parity + Singee manifest check
+    model_full = build_voxglue_model(cfg).eval()
+    assert model_full.b_enc.in_channels == 2
+    with tempfile.TemporaryDirectory(prefix="voxglue-v4-onnx-") as tmp:
+        pack_dir = export_pack(model_full, cfg, out_dir=tmp, fmt="onnx")
+        rcfg = json.loads((pack_dir / "voxglue_config.json").read_text(encoding="utf-8"))
+        assert rcfg["arch"] == "v4_moe" and rcfg["featureSet"] == "v4"
+        assert rcfg["consoleVersion"] == 4 and rcfg["inferMoeTau"] == 0.12
+        assert rcfg["inputShape"] == [1, 500, 171]
+        manifest_path = pack_dir / "model-manifest.json"
+        singee_manifest_cli = Path("/Users/zhaoziqian/singee/ops/manifest.py")
+        if singee_manifest_cli.is_file():
+            res = subprocess.run(
+                [sys.executable, str(singee_manifest_cli), "verify-model-manifest", "--manifest", str(manifest_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert res.returncode == 0, f"Singee manifest check failed: {res.stdout}\n{res.stderr}"
+
+
+def test_issue8_three_anchors_lufs_previews_and_level_invariance() -> None:
+    import soundfile as sf
+    from torch.utils.data import DataLoader
+
+    from voxglue.benchmark import (
+        compute_anchor_mixes,
+        crest_factor_error_db,
+        evaluate_level_invariance,
+        evaluate_validation_anchors,
+        format_benchmark_markdown,
+        integrated_lufs_db,
+        match_integrated_lufs,
+        save_preview_wav_bundle,
+        stereo_width_error_db,
+    )
+    from voxglue.corpus_v3 import VoxGlueV3ShardDataset, _float_to_i16
+
+    sr = 48_000
+    # 1. Exact ITU-R BS.1770-4 calibration: stereo 1000 Hz full-scale sine -> 0.00 ± 0.05 LUFS
+    t2 = torch.arange(sr * 2, dtype=torch.float32) / float(sr)
+    sine_0db = torch.sin(2.0 * 3.141592653589793 * 1000.0 * t2).unsqueeze(0).expand(2, -1)
+    lufs_0 = float(integrated_lufs_db(sine_0db, sr).item())
+    assert abs(lufs_0 - 0.0) < 0.05, f"BS.1770-4 0 dBFS stereo 1 kHz sine expected ~0.0 LUFS, got {lufs_0:.4f}"
+
+    sine_m18 = sine_0db * (10.0 ** (-18.0 / 20.0))
+    lufs_m18 = float(integrated_lufs_db(sine_m18, sr).item())
+    assert abs(lufs_m18 - (-18.0)) < 0.05, f"Expected -18.0 LUFS, got {lufs_m18:.4f}"
+
+    matched = match_integrated_lufs(sine_m18 * (10.0 ** (-8.0 / 20.0)), -16.0, sr, peak_ceiling=0.99)
+    lufs_matched = float(integrated_lufs_db(matched, sr).item())
+    assert abs(lufs_matched - (-16.0)) < 0.05, f"match_integrated_lufs drifted: {lufs_matched:.4f}"
+
+    # 2. Anchor-Oracle-Gain mathematical invariants (< 1e-4 dB RMS error, zero Side/reverb, zero EQ/dynamics)
+    torch.manual_seed(2026)
+    n_s = sr * 2
+    vocal_dry = torch.randn(2, n_s) * 0.05
+    bgm_stereo = torch.randn(2, 2, n_s) * 0.08
+    # Construct stereo target vocal with different L/R stereo width + spectral tilt + different loudness
+    v_tgt_l = torch.randn(2, n_s) * 0.14
+    v_tgt_r = torch.randn(2, n_s) * 0.11
+    vocal_target = torch.stack([v_tgt_l, v_tgt_r], dim=1)
+
+    anchors = compute_anchor_mixes(vocal_dry, bgm_stereo, vocal_target=vocal_target, sample_rate_hz=sr)
+    assert set(anchors.keys()) == {"raw_dry_sum", "blind_lufs_sum", "oracle_gain_sum"}
+
+    ora = anchors["oracle_gain_sum"]
+    ora_rms = torch.sqrt(ora["vocal"].square().mean(dim=(1, 2)))
+    tgt_rms = torch.sqrt(vocal_target.square().mean(dim=(1, 2)))
+    rms_err_db = (20.0 * torch.log10(ora_rms / tgt_rms)).abs().max().item()
+    assert rms_err_db < 1e-4, f"Anchor-Oracle-Gain RMS error exceeded 1e-4 dB: {rms_err_db:.6e}"
+    # Zero stereo Side channel (no reverb/widening)
+    side_max = float((ora["vocal"][:, 0, :] - ora["vocal"][:, 1, :]).abs().max().item())
+    assert side_max == 0.0, f"Anchor-Oracle-Gain introduced Side energy: {side_max}"
+    # Pure scalar gain across every sample (no EQ/compression/rider)
+    reconstructed = ora["vocal"][:, 0, :] / ora["gain_lin"].unsqueeze(-1)
+    assert torch.allclose(reconstructed, vocal_dry, atol=1e-6), "Anchor-Oracle-Gain altered waveform shape (EQ/dynamics)"
+    assert torch.allclose(ora["mix"], bgm_stereo + ora["vocal"], atol=1e-6)
+
+    # 3. Anchor-Blind-LUFS strict blindness + ±10 dB input vocal scale invariance (< 1e-4 dB)
+    anchors_other_tgt = compute_anchor_mixes(vocal_dry, bgm_stereo, vocal_target=vocal_target * 3.7, sample_rate_hz=sr)
+    assert torch.allclose(
+        anchors["blind_lufs_sum"]["mix"], anchors_other_tgt["blind_lufs_sum"]["mix"], atol=1e-7
+    ), "Anchor-Blind-LUFS leaked vocal_target"
+
+    for shift_db in (-10.0, 10.0):
+        scale = 10.0 ** (shift_db / 20.0)
+        anc_s = compute_anchor_mixes(vocal_dry * scale, bgm_stereo, vocal_target=None, sample_rate_hz=sr)
+        rms_base = float(anchors["blind_lufs_sum"]["vocal"].square().mean().sqrt().item())
+        rms_shift = float(anc_s["blind_lufs_sum"]["vocal"].square().mean().sqrt().item())
+        diff_db = abs(20.0 * float(torch.log10(torch.tensor(rms_shift / rms_base)).item()))
+        assert diff_db < 1e-4, f"Anchor-Blind-LUFS not invariant to {shift_db:+.0f} dB shift: {diff_db:.6f} dB"
+        assert torch.allclose(anc_s["blind_lufs_sum"]["mix"], anchors["blind_lufs_sum"]["mix"], atol=1e-5)
+
+    # 4. Extended metrics sanity (Crest Factor & Stereo Width)
+    assert crest_factor_error_db(vocal_target, vocal_target, sr) < 1e-5
+    assert stereo_width_error_db(vocal_target, vocal_target, sr) < 1e-5
+    assert stereo_width_error_db(ora["vocal"], vocal_target, sr) > 10.0
+
+    # 5. Equal-LUFS preview export writes *_dry_lufs_norm.wav aligned to target LUFS
+    mix_target = (bgm_stereo + vocal_target) * 0.5
+    mix_pred = (bgm_stereo + ora["vocal"]) * 0.5
+    with tempfile.TemporaryDirectory(prefix="voxglue-issue8-preview-") as tmp:
+        written = save_preview_wav_bundle(
+            Path(tmp),
+            "epoch_001",
+            sr,
+            vocal_dry[0],
+            bgm_stereo[0],
+            mix_pred[0],
+            mix_target[0],
+            vocal_target_2d=vocal_target[0],
+            export_full_ab=True,
+        )
+        for key in ("dry_raw", "dry_lufs_norm", "voxglue", "target", "voxglue_lufs_norm", "oracle_lufs_norm"):
+            assert written[key].is_file(), f"Missing preview file: {key}"
+        dry_norm_wav, r_sr = sf.read(str(written["dry_lufs_norm"]), dtype="float32", always_2d=True)
+        tgt_wav, _ = sf.read(str(written["target"]), dtype="float32", always_2d=True)
+        assert r_sr == sr
+        lufs_dn = float(integrated_lufs_db(torch.from_numpy(dry_norm_wav.T), sr).item())
+        lufs_tg = float(integrated_lufs_db(torch.from_numpy(tgt_wav.T), sr).item())
+        assert abs(lufs_dn - lufs_tg) < 0.08, f"Preview dry_lufs_norm mismatch: {lufs_dn:.2f} vs {lufs_tg:.2f}"
+
+    # 6. End-to-end evaluate_validation_anchors + evaluate_level_invariance + Markdown formatter on compact v4_moe CPU
+    root = Path(__file__).resolve().parents[1]
+    cfg_small = VoxGlueConfig.from_yaml(root / "configs" / "voxglue_v4_general.yaml")
+    cfg_small.audio.window_frames = 50
+    cfg_small.audio.vocal_eq_pool_factor = 10
+    cfg_small.model.d_model = 64
+    cfg_small.model.n_heads = 4
+    cfg_small.model.n_blocks = 2
+    cfg_small.model.conv2d_channels = 8
+    n_win = cfg_small.audio.window_samples
+    v_clean = torch.randn(2, n_win) * 0.08
+    v_df3 = v_clean.mean(dim=0)
+    b_st = torch.randn(2, n_win) * 0.08
+    m_st = v_clean + b_st
+    windows = [
+        {
+            "track_uid": f"musdb18hq/test/s{k}",
+            "is_true_stem": 1,
+            "mix_i16": _float_to_i16(m_st),
+            "bgm_i16": _float_to_i16(b_st),
+            "voc_clean_i16": _float_to_i16(v_clean),
+            "voc_df3_i16": _float_to_i16(v_df3),
+        }
+        for k in range(2)
+    ]
+    with tempfile.TemporaryDirectory(prefix="voxglue-issue8-eval-") as tmp:
+        sp = Path(tmp) / "val_gold.pt"
+        torch.save({"windows": windows, "shard_idx": 0}, sp)
+        val_ds = VoxGlueV3ShardDataset(
+            [sp], vocal_profile="general", target_samples=n_win, varispeed_semitones=0.0, true_stem_only=True, deterministic=True
+        )
+        val_loader = DataLoader(val_ds, batch_size=2, shuffle=False)
+        degrader = DryVocalDegrader(sample_rate_hz=sr, profile="general").eval()
+        criterion = VoxGlueLoss(cfg_small.training.loss_weights, sample_rate_hz=sr).eval()
+        val_anc = evaluate_validation_anchors(val_loader, degrader, criterion, cfg_small, torch.device("cpu"))
+        for k in ("raw_dry_sum", "blind_lufs_sum", "oracle_gain_sum"):
+            assert k in val_anc and val_anc[k]["loss"] > 0.0 and torch.isfinite(torch.tensor(val_anc[k]["loss"]))
+
+        m_small = build_voxglue_model(cfg_small).eval()
+        e_small = VoxGlueFeatureExtractor(cfg_small.audio).eval()
+        c_small = DiffVoxConsole(cfg_small, reverb_ir_sec=0.35).eval()
+        li = evaluate_level_invariance(
+            m_small,
+            e_small,
+            c_small,
+            criterion,
+            val_loader,
+            degrader,
+            cfg_small,
+            torch.device("cpu"),
+            offsets_db=(-12.0, 0.0, 12.0),
+        )
+        assert len(li["curves"]["voxglue"]) == 3
+        assert li["summary"]["blind_lufs_sum"]["voc_lufs_spread_db"] < 0.05
+        md = format_benchmark_markdown(
+            {
+                "pack_id": cfg_small.pack_id,
+                "version": cfg_small.version,
+                "arch": cfg_small.model.arch,
+                "vocal_profile": cfg_small.training.vocal_profile,
+                "checkpoint_epoch": 1,
+                "num_segments": 2,
+                "seed": 20261224,
+                "val_anchors": val_anc,
+                "voxglue": val_anc["oracle_gain_sum"],
+                "deltas": {
+                    "vs_raw_dry_sum": {"loss": {"delta": -0.1, "pct_reduction": 5.0}},
+                    "vs_blind_lufs_sum": {"loss": {"delta": -0.05, "pct_reduction": 2.5}},
+                    "vs_oracle_gain_sum": {"loss": {"delta": 0.0, "pct_reduction": 0.0}},
+                },
+                "expert_pi": [0.25, 0.25, 0.25, 0.25],
+                "dsp_telemetry": {"vocal_gain_db": 0.0},
+                "level_invariance": li,
+            }
+        )
+        assert "Anchor-Oracle-Gain" in md and "±12 dB" in md
+
+
 if __name__ == "__main__":
     test_feature_extractor_shapes_and_ref_mask()
     print("[PASS] test_feature_extractor_shapes_and_ref_mask")
@@ -339,6 +1227,20 @@ if __name__ == "__main__":
     print("[PASS] test_dfnet3_vorbis_roundtrip_and_profile_config")
     test_covariant_gain_aug_and_dfnet3_v2_config()
     print("[PASS] test_covariant_gain_aug_and_dfnet3_v2_config")
+    test_v3_moe_8m_params_soft_em_and_onnx_export()
+    print("[PASS] test_v3_moe_8m_params_soft_em_and_onnx_export")
+    test_v3_shard_dataset_and_yaml_configs()
+    print("[PASS] test_v3_shard_dataset_and_yaml_configs")
+    test_roformer_two_window_prescreen_reuse_and_early_reject()
+    print("[PASS] test_roformer_two_window_prescreen_reuse_and_early_reject")
+    test_v3_phase2_gpu_varispeed_and_shared_cache()
+    print("[PASS] test_v3_phase2_gpu_varispeed_and_shared_cache")
+    test_v3_1_zero_mean_rider_mid_mask_and_spatial_gate()
+    print("[PASS] test_v3_1_zero_mean_rider_mid_mask_and_spatial_gate")
+    test_v4_all_seven_issues_closed_loop()
+    print("[PASS] test_v4_all_seven_issues_closed_loop")
+    test_issue8_three_anchors_lufs_previews_and_level_invariance()
+    print("[PASS] test_issue8_three_anchors_lufs_previews_and_level_invariance")
     test_onnx_export_and_manifest_schema()
     print("[PASS] test_onnx_export_and_manifest_schema")
     print("ALL VOXGLUE SMOKE TESTS PASSED")

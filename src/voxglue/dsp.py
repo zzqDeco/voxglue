@@ -111,6 +111,7 @@ class DiffVoxConsole(nn.Module):
         self.n_fft = n_fft
         self.hop_length = self.cfg.audio.hop_length
         self.env_hop = max(1, sr // 100)  # 10 ms RMS envelope frames
+        self.console_version = int(self.cfg.model.console_version)
 
         self.register_buffer("window", torch.hann_window(n_fft), persistent=False)
         v_real, v_imag = build_min_phase_bases(sr, n_fft, self.cfg.bands.vocal_eq_centers_hz)
@@ -135,6 +136,13 @@ class DiffVoxConsole(nn.Module):
         freqs_ir = torch.linspace(0.0, float(sr) * 0.5, n_ir_fft // 2 + 1)
         hi_mask = torch.sigmoid((freqs_ir - 3500.0) / 800.0)
         lo_mask = 1.0 - hi_mask
+        if self.console_version >= 4:
+            # Abbey Road Reverb Trick (Issue #6.2): 220 Hz low-cut + 6.5 kHz smooth sibilance high-cut
+            hp_abbey = 1.0 / torch.sqrt(1.0 + torch.pow(220.0 / freqs_ir.clamp_min(1.0), 4.0))
+            lp_abbey = 1.0 / torch.sqrt(1.0 + torch.pow(freqs_ir / 6500.0, 4.0))
+            abbey_mask = hp_abbey * lp_abbey
+            lo_mask = lo_mask * abbey_mask
+            hi_mask = hi_mask * abbey_mask
 
         def _split_carrier(noise: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
             spec = torch.fft.rfft(noise, n=n_ir_fft)
@@ -162,6 +170,10 @@ class DiffVoxConsole(nn.Module):
         for ms, g in er_taps_r:
             idx = min(ir_len - 1, max(1, int(round(ms * 0.001 * sr))))
             er_ir[1, idx] = g
+        if self.console_version >= 4:
+            lp_er = 1.0 / torch.sqrt(1.0 + torch.pow(freqs_ir / 6500.0, 4.0))
+            er_spec = torch.fft.rfft(er_ir, n=n_ir_fft)
+            er_ir = torch.fft.irfft(er_spec * lp_er.unsqueeze(0), n=n_ir_fft)[:, :ir_len]
         self.register_buffer("er_ir", er_ir, persistent=False)
 
     def _apply_min_phase_band_eq(
@@ -170,14 +182,16 @@ class DiffVoxConsole(nn.Module):
         band_gains_db: torch.Tensor,
         real_basis: torch.Tensor,
         imag_basis: torch.Tensor,
+        hop_length: int | None = None,
     ) -> torch.Tensor:
         """Applies time-varying minimum-phase EQ from band gains `(B, T_eq, K)` to `mono (B, N)`."""
         _, n_samples = mono.shape
+        hop = self.hop_length if hop_length is None else int(hop_length)
         win = self.window.to(device=mono.device, dtype=mono.dtype)
         spec = torch.stft(
             mono,
             n_fft=self.n_fft,
-            hop_length=self.hop_length,
+            hop_length=hop,
             win_length=self.n_fft,
             window=win,
             center=True,
@@ -202,12 +216,49 @@ class DiffVoxConsole(nn.Module):
         return torch.istft(
             spec * h_complex,
             n_fft=self.n_fft,
-            hop_length=self.hop_length,
+            hop_length=hop,
             win_length=self.n_fft,
             window=win,
             center=True,
             length=n_samples,
         )
+
+    def _apply_deesser(self, mono: torch.Tensor) -> torch.Tensor:
+        """Relative-threshold split-band differentiable De-Esser (Issue #6.2).
+
+        Transparently bypasses vowels (`hi_db <= body_db + 1.5 dB`) while tucking harsh
+        `> 4.8 kHz` sibilant bursts after bright DFNet3 compensation EQ.
+        """
+        bsz, n_samples = mono.shape
+        x_body = F.avg_pool1d(
+            F.pad(mono.unsqueeze(1), (4, 4), mode="reflect"), kernel_size=9, stride=1
+        ).squeeze(1)
+        x_hi = mono - x_body
+
+        hop = self.env_hop
+        t_env = (n_samples + hop - 1) // hop
+        pad_len = t_env * hop - n_samples
+        hi_pad = F.pad(x_hi, (0, pad_len)) if pad_len > 0 else x_hi
+        bd_pad = F.pad(x_body, (0, pad_len)) if pad_len > 0 else x_body
+
+        rms_hi = torch.sqrt(hi_pad.view(bsz, t_env, hop).square().mean(dim=-1).clamp_min(EPS))
+        rms_bd = torch.sqrt(bd_pad.view(bsz, t_env, hop).square().mean(dim=-1).clamp_min(EPS))
+        tau = torch.full((bsz,), 8.0, device=mono.device, dtype=torch.float32)
+        env_hi = self._causal_exp_smooth(rms_hi, tau).clamp_min(1e-6)
+        env_bd = self._causal_exp_smooth(rms_bd, tau).clamp_min(1e-6)
+
+        hi_db = 20.0 * torch.log10(env_hi)
+        bd_db = 20.0 * torch.log10(env_bd)
+        gate = torch.sigmoid((hi_db - (-38.0)) / 2.5)
+        excess = F.relu((hi_db - bd_db) - 1.5)
+        gr_deess_db = (0.65 * excess * gate).clamp(0.0, 6.5)
+        g_hi = F.interpolate(
+            torch.pow(10.0, -gr_deess_db / 20.0).unsqueeze(1),
+            size=n_samples,
+            mode="linear",
+            align_corners=True,
+        ).squeeze(1)
+        return x_body + x_hi * g_hi.to(dtype=mono.dtype)
 
     def _causal_exp_smooth(self, x: torch.Tensor, tau_ms: torch.Tensor) -> torch.Tensor:
         """Applies per-batch differentiable causal exponential smoothing on `(B, T)` at 100 Hz."""
@@ -340,6 +391,15 @@ class DiffVoxConsole(nn.Module):
                 slope * over_db,
             ),
         ).clamp(0.0, 2.2)
+        if self.console_version >= 4:
+            # Issue #6.1: proportional makeup only (exact 0.00 dB gain when gr_db == 0)
+            gain_env = torch.pow(10.0, (-0.65 * gr_db) / 20.0)
+            gain_audio = F.interpolate(
+                gain_env.unsqueeze(1), size=n_samples, mode="linear", align_corners=True
+            )
+            glued = stereo * gain_audio
+            # Unity small-signal derivative tanh'(0)==1.0 -> exact 0.000 dB idle gain
+            return glued + 0.04 * (torch.tanh(glued) - glued)
         gain_env = torch.pow(10.0, (0.6 - gr_db) / 20.0)
         gain_audio = F.interpolate(
             gain_env.unsqueeze(1), size=n_samples, mode="linear", align_corners=True
@@ -370,6 +430,8 @@ class DiffVoxConsole(nn.Module):
             self.vocal_eq_real_basis,
             self.vocal_eq_imag_basis,
         )
+        if self.console_version >= 4:
+            vocal_eq = self._apply_deesser(vocal_eq)
 
         # 2. 50 Hz vocal rider + soft-knee optical compressor
         rider_audio = F.interpolate(
@@ -399,11 +461,13 @@ class DiffVoxConsole(nn.Module):
         # 4. 8-band dynamic Mid-channel BGM pocket carving (Side completely untouched)
         bgm_mid = 0.5 * (bgm_stereo[:, 0, :] + bgm_stereo[:, 1, :])
         bgm_side = 0.5 * (bgm_stereo[:, 0, :] - bgm_stereo[:, 1, :])
+        bgm_hop = (self.n_fft // 4) if self.console_version >= 4 else self.hop_length
         bgm_mid_carved = self._apply_min_phase_band_eq(
             bgm_mid,
             -bgm_mid_cut_db,
             self.bgm_cut_real_basis,
             self.bgm_cut_imag_basis,
+            hop_length=bgm_hop,
         )
 
         b_gain = torch.pow(10.0, params["bgm_gain_db"] / 20.0).view(bsz, 1, 1)

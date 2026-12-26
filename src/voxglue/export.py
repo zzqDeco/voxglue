@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -15,24 +16,72 @@ import onnx
 import torch
 
 from voxglue.config import VoxGlueConfig
-from voxglue.model import VoxGlueNet
+from voxglue.model import build_voxglue_model
 
 OUTPUT_NAMES = ["rider_db", "vocal_eq_db", "bgm_mid_cut_db", "global_params"]
 WEIGHTS_LICENSE = "CC BY-NC-SA 4.0"
 WEIGHTS_ATTRIBUTION = (
-    "VoxGlue (Apache-2.0 code); weights trained on MUSDB18 / MedleyDB / MoisesDB "
+    "VoxGlue v4 (Apache-2.0 code); weights trained on MUSDB18-HQ / MedleyDB / MoisesDB "
     "(CC BY-NC-SA 4.0, non-commercial only)"
 )
 
 
+class _FP16VoxGlueWrapper(torch.nn.Module):
+    """Runs VoxGlue in FP16 internally for Apple Neural Engine / GPU while keeping external I/O FP32."""
+
+    def __init__(self, inner: torch.nn.Module) -> None:
+        super().__init__()
+        self.inner = inner.half()
+
+    def forward(
+        self, features: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        rider_db, vocal_eq_db, bgm_mid_cut_db, global_params = self.inner(features.to(torch.float16))
+        return (
+            rider_db.to(torch.float32),
+            vocal_eq_db.to(torch.float32),
+            bgm_mid_cut_db.to(torch.float32),
+            global_params.to(torch.float32),
+        )
+
+
+def canonical_sha256_and_size(path: Path) -> tuple[str, int]:
+    """Matches `ModelPackManager.canonicalSHA256AndSize(at:)` in SingeeAssets."""
+    digest = hashlib.sha256()
+    if path.is_file():
+        size = 0
+        with path.open("rb") as handle:
+            while chunk := handle.read(1024 * 1024):
+                digest.update(chunk)
+                size += len(chunk)
+        return digest.hexdigest(), size
+
+    if not path.is_dir():
+        raise FileNotFoundError(f"Expected file or directory at {path}")
+
+    entries: list[tuple[str, Path]] = []
+    for child in path.rglob("*"):
+        if not child.is_file() or child.name == ".DS_Store":
+            continue
+        rel = child.relative_to(path).as_posix()
+        entries.append((rel, child))
+    entries.sort(key=lambda item: item[0].encode("utf-8"))
+
+    total_size = 0
+    for rel, child in entries:
+        file_size = child.stat().st_size
+        total_size += file_size
+        digest.update(rel.encode("utf-8"))
+        digest.update(b"\x00")
+        digest.update(f"{file_size}\n".encode("utf-8"))
+        with child.open("rb") as handle:
+            while chunk := handle.read(1024 * 1024):
+                digest.update(chunk)
+    return digest.hexdigest(), total_size
+
+
 def sha256_file(path: Path) -> tuple[str, int]:
-    h = hashlib.sha256()
-    size = 0
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(chunk)
-            size += len(chunk)
-    return h.hexdigest(), size
+    return canonical_sha256_and_size(path)
 
 
 def write_model_manifest(
@@ -41,7 +90,7 @@ def write_model_manifest(
     artifact_path: Path,
     fmt: str,
 ) -> Path:
-    digest, size_bytes = sha256_file(artifact_path)
+    digest, size_bytes = canonical_sha256_and_size(artifact_path)
     min_os = "27.0" if fmt in ("aimodel", "aimodelc") else "10.0"
     manifest: dict[str, Any] = {
         "schemaVersion": 1,
@@ -66,7 +115,7 @@ def write_model_manifest(
 
 
 def verify_onnx_parity(
-    model: VoxGlueNet,
+    model: torch.nn.Module,
     onnx_path: Path,
     dummy_input: torch.Tensor,
     atol: float = 1e-4,
@@ -96,7 +145,7 @@ def verify_onnx_parity(
 
 
 def export_pack(
-    model: VoxGlueNet,
+    model: torch.nn.Module,
     cfg: VoxGlueConfig,
     out_dir: str | Path,
     fmt: str = "onnx",
@@ -135,19 +184,30 @@ def export_pack(
 
     if fmt == "aimodel":
         try:
-            import coreai_torch  # type: ignore[import-not-found]
+            from coreai_torch import TorchConverter, get_decomp_table  # type: ignore[import-not-found]
         except ImportError as exc:
             raise RuntimeError(
                 "Apple 27 CoreAI export requires `coreai-torch` (macOS 27 environment)."
             ) from exc
         aimodel_path = pack_dir / "model.aimodel"
-        exported = torch.export.export(model_cpu, (dummy,))
-        ai_model = coreai_torch.convert(exported, compute_precision="fp16")
-        ai_model.save(str(aimodel_path))
-        # Hash the primary artifact file inside the bundle (or single file)
-        artifact_file = aimodel_path if aimodel_path.is_file() else next(aimodel_path.rglob("*"), aimodel_path)
-        write_model_manifest(pack_dir, cfg, artifact_file, fmt="aimodel")
-        print(f"[voxglue.export] exported CoreAI pack -> {pack_dir}")
+        wrapper = _FP16VoxGlueWrapper(model_cpu).eval()
+        exported = torch.export.export(wrapper, (dummy,)).run_decompositions(get_decomp_table())
+        converter = TorchConverter()
+        converter.add_exported_program(
+            exported,
+            input_names=["features"],
+            output_names=OUTPUT_NAMES,
+            entrypoint_name="main",
+        )
+        program = converter.to_coreai()
+        if aimodel_path.exists():
+            if aimodel_path.is_dir():
+                shutil.rmtree(aimodel_path)
+            else:
+                aimodel_path.unlink()
+        program.save_asset(aimodel_path.resolve())
+        manifest_path = write_model_manifest(pack_dir, cfg, aimodel_path, fmt="aimodel")
+        print(f"[voxglue.export] exported CoreAI FP16 pack -> {pack_dir} (manifest={manifest_path})")
         return pack_dir
 
     raise ValueError(f"Unsupported export format: {fmt!r} (expected 'onnx' or 'aimodel')")
@@ -163,7 +223,7 @@ def main() -> None:
     args = parser.parse_args()
 
     cfg = VoxGlueConfig.from_yaml(args.config)
-    model = VoxGlueNet(cfg)
+    model = build_voxglue_model(cfg)
 
     if args.checkpoint is not None:
         ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=False)

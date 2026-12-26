@@ -16,6 +16,7 @@ import torch
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
+from voxglue.benchmark import save_preview_wav_bundle
 from voxglue.config import VoxGlueConfig
 from voxglue.datasets import (
     VoxGlueMultitrackDataset,
@@ -42,13 +43,17 @@ def _save_preview_wavs(
     mix_pred: torch.Tensor,
     mix_target: torch.Tensor,
 ) -> None:
-    """Writes Dry+BGM, VoxGlue Mix, and Reference Target WAV previews for listening checks."""
-    out_dir = save_dir / "previews"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    dry_mix = (bgm_stereo[0] + vocal_dry[0].unsqueeze(0)).clamp(-1.0, 1.0)
-    sf.write(str(out_dir / f"epoch_{epoch:03d}_dry_raw.wav"), dry_mix.detach().cpu().T.numpy(), sr, subtype="PCM_16")
-    sf.write(str(out_dir / f"epoch_{epoch:03d}_voxglue.wav"), mix_pred[0].detach().cpu().clamp(-1.0, 1.0).T.numpy(), sr, subtype="PCM_16")
-    sf.write(str(out_dir / f"epoch_{epoch:03d}_target.wav"), mix_target[0].detach().cpu().clamp(-1.0, 1.0).T.numpy(), sr, subtype="PCM_16")
+    """Writes Dry+BGM, equal-LUFS Dry+BGM, VoxGlue Mix, and Reference Target WAV previews."""
+    save_preview_wav_bundle(
+        save_dir / "previews",
+        f"epoch_{epoch:03d}",
+        sr,
+        vocal_dry[0],
+        bgm_stereo[0],
+        mix_pred[0],
+        mix_target[0],
+        export_full_ab=False,
+    )
 
 
 def _atomic_torch_save(payload: dict[str, Any], path: Path) -> None:

@@ -48,6 +48,8 @@ class AudioConfig:
     bgm_mid_erb_bands: int = 48
     bgm_side_erb_bands: int = 16
     vocal_eq_pool_factor: int = 20
+    use_ref_stream: bool = True
+    feature_set: str = "v3"  # "v3" (134-dim) | "v4" (171-dim 2ch M/S + sibilance + anchors)
 
     @property
     def window_samples(self) -> int:
@@ -59,11 +61,17 @@ class AudioConfig:
 
     @property
     def vocal_feat_dim(self) -> int:
+        if self.feature_set == "v4":
+            # 64 log-ERB + RMS + crest + subharmonic log-F0 + voicing + sibilance + v_p90 + v_rel
+            return self.num_erb_bands + 7
         # 64 log-ERB + RMS + crest + log-F0 + voicing_conf
         return self.num_erb_bands + 4
 
     @property
     def bgm_feat_dim(self) -> int:
+        if self.feature_set == "v4":
+            # Mid ERB + Side ERB + b_mid_rms + b_crest + b_side_rms + b_rel_p75
+            return self.bgm_mid_erb_bands + self.bgm_side_erb_bands + 4
         # 48 Mid ERB + 16 Side ERB + short-term loudness + crest
         return self.bgm_mid_erb_bands + self.bgm_side_erb_bands + 2
 
@@ -74,7 +82,9 @@ class AudioConfig:
 
     @property
     def total_feat_dim(self) -> int:
-        return self.vocal_feat_dim + self.bgm_feat_dim + self.ref_feat_dim
+        if self.use_ref_stream:
+            return self.vocal_feat_dim + self.bgm_feat_dim + self.ref_feat_dim
+        return self.vocal_feat_dim + self.bgm_feat_dim
 
     @property
     def vocal_eq_frames(self) -> int:
@@ -93,14 +103,20 @@ class BandsConfig:
 
 @dataclass
 class ModelConfig:
+    arch: str = "v1"  # "v1" | "v3_moe" | "v4_moe"
     d_model: int = 160
     n_heads: int = 4
     n_blocks: int = 4
+    ffn_mult: int = 2
+    num_experts: int = 1
+    conv2d_channels: int = 32
     dropout: float = 0.1
     rider_max_db: float = 6.0
     vocal_eq_max_db: float = 8.0
     bgm_mid_cut_max_db: float = 4.5
     num_global_params: int = 10
+    infer_moe_tau: float = 0.0  # 0.0 = legacy hard Top-1; >0 (e.g. 0.12) = soft convex routing
+    console_version: int = 1  # 1 = legacy v1..v3 console; 4 = v4 console (zero glue offset + de-esser + Abbey Road reverb + 75% OLA)
 
 
 @dataclass
@@ -110,16 +126,33 @@ class LossWeights:
     vocal_stft: float = 0.5
     loudness: float = 0.4
     smoothness: float = 0.05
+    vocal_loudness: float = 0.0
+    stereo_space_env: float = 0.0
+    bgm_cut_aux: float = 0.0
+    perceptual_floor_db: float | None = None
+    curvature_smoothness: bool = False
 
 
 @dataclass
 class TrainingConfig:
     vocal_profile: str = "general"  # "general" | "dfnet3"
     bgm_gain_aug_db: float = 0.0
+    bgm_gain_min_db: float | None = None
+    covariant_headroom_min_db: float = 0.0
+    vocal_offset_span_db: float | None = None
+    bgm_mid_mask_aug_db: float = 0.0
+    bgm_mid_mask_prob: float = 0.30
+    gate_pseudo_spatial: bool = False
+    varispeed_semitones: float = 0.0
     batch_size: int = 12
     lr: float = 3.0e-4
     weight_decay: float = 1.0e-4
     epochs: int = 60
+    stage2_true_stem_epochs: int = 0
+    moe_tau_start: float = 0.45
+    moe_tau_end: float = 0.10
+    moe_balance_weight: float = 0.03
+    moe_min_resp: float = 0.03
     ref_dropout_prob: float = 0.5
     min_ref_separation_sec: float = 20.0
     min_vocal_rms_dbfs: float = -42.0
@@ -173,6 +206,12 @@ class VoxGlueConfig:
             "schemaVersion": 1,
             "packId": self.pack_id,
             "version": self.version,
+            "arch": self.model.arch,
+            "featureSet": self.audio.feature_set,
+            "consoleVersion": self.model.console_version,
+            "inferMoeTau": self.model.infer_moe_tau,
+            "useRefStream": self.audio.use_ref_stream,
+            "numExperts": self.model.num_experts,
             "vocalProfile": self.training.vocal_profile,
             "sampleRateHz": self.audio.sample_rate_hz,
             "nFft": self.audio.n_fft,

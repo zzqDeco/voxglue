@@ -282,3 +282,12 @@ def decode_global_params(global_params: torch.Tensor) -> dict[str, torch.Tensor]
         "reverb_rt60_s": 0.4 + 2.0 * g[:, 8],
         "reverb_damp_ratio": 0.2 + 0.7 * g[:, 9],
     }
+
+
+def build_voxglue_model(cfg: VoxGlueConfig) -> nn.Module:
+    """Factory instantiating either `VoxGlueNet` (`arch='v1'`) or `VoxGlueMoENet` (`arch='v3_moe'|'v4_moe'`)."""
+    if cfg.model.arch in ("v3_moe", "v4_moe"):
+        from voxglue.model_v3 import VoxGlueMoENet
+
+        return VoxGlueMoENet(cfg)
+    return VoxGlueNet(cfg)
