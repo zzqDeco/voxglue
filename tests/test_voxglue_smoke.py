@@ -1212,6 +1212,151 @@ def test_issue8_three_anchors_lufs_previews_and_level_invariance() -> None:
         assert "Anchor-Oracle-Gain" in md and "±12 dB" in md
 
 
+def test_corpus_v4_zero_approval_expansion_and_dedup() -> None:
+    from voxglue.corpus_v3 import VoxGlueV3ShardDataset, _float_to_i16
+    from voxglue.studio_fx import StudioForwardMixRenderer, build_musdb18_blocklist, is_musdb18_overlap
+
+    # 1. Strict MUSDB18 zero-leakage deduplication (Cambridge-MT overlaps blocked, new songs allowed)
+    bl = build_musdb18_blocklist(["musdb18hq/train/A Classic Education - NightOwl"])
+    assert is_musdb18_overlap("Actions", "South Of The Water", bl)
+    assert is_musdb18_overlap("Al James", "Schoolboy Fascination", bl)
+    assert is_musdb18_overlap("AM Contra", "Heart Peripheral", bl)
+    assert is_musdb18_overlap("The Easton Ellises", "Falcon 69", bl)
+    assert is_musdb18_overlap("A Classic Education", "NightOwl", bl)
+    assert not is_musdb18_overlap("Admiral Crumple", "Keeps Flowing", bl)
+    assert not is_musdb18_overlap("Andres Guazzelli", "Attention", bl)
+
+    # 2. StudioForwardMixRenderer: raw dry mic -> stereo studio mix + uncarved BGM + zero DC gain bias
+    sr = 48_000
+    n_s = sr * 2
+    t = torch.arange(n_s, dtype=torch.float32) / float(sr)
+    # Two-phrase singing signal (quiet first half, louder second half) to verify phrase leveling
+    raw_lead = torch.zeros(n_s)
+    raw_lead[: sr // 2] = 0.04 * torch.sin(2.0 * 3.14159265 * 260.0 * t[: sr // 2])
+    raw_lead[sr : int(1.8 * sr)] = 0.18 * torch.sin(2.0 * 3.14159265 * 330.0 * t[sr : int(1.8 * sr)])
+    torch.manual_seed(42)
+    inst_groups = {
+        "Rhy": torch.randn(2, n_s) * 0.08,
+        "Bass": torch.randn(2, n_s) * 0.07,
+        "Gtr": torch.randn(2, n_s) * 0.06,
+    }
+    bv = torch.randn(2, n_s) * 0.04
+    renderer = StudioForwardMixRenderer(sample_rate_hz=sr, device="cpu")
+    bgm_bus = renderer.assemble_rawstems_bgm(inst_groups, bv_stereo=bv, seed=101, target_len=n_s)
+    assert bgm_bus.shape == (2, n_s) and torch.isfinite(bgm_bus).all() and float(bgm_bus.abs().max()) <= 0.80
+
+    out = renderer.render_forward_mix(raw_lead, bgm_bus, seed=101, style="pop")
+    for k in ("voc_raw_dry", "voc_wet", "bgm_uncarved", "mix_target"):
+        assert torch.isfinite(out[k]).all(), f"Non-finite studio_fx output: {k}"
+    # Stereo reverb adds genuine stereo Side energy to vocal target
+    side_max = float((out["voc_wet"][0] - out["voc_wet"][1]).abs().max().item())
+    assert side_max > 1e-3, f"StudioForwardMixRenderer produced mono vocal: side_max={side_max}"
+    # Static RMS alignment between voc_raw_dry and voc_wet (< 0.25 dB DC bias)
+    rms_raw = float(out["voc_raw_dry"].square().mean().sqrt().item())
+    rms_wet = float(out["voc_wet"].square().mean().sqrt().item())
+    dc_err_db = abs(20.0 * float(torch.log10(torch.tensor(rms_raw / max(rms_wet, 1e-8))).item()))
+    assert dc_err_db < 0.25, f"Unexpected static RMS bias in studio_fx: {dc_err_db:.3f} dB"
+    # Uncarved BGM genuinely differs from carved BGM inside mix_target
+    carve_diff = float((out["mix_target"] - (out["voc_wet"] + out["bgm_uncarved"])).abs().max().item())
+    assert carve_diff > 1e-3, f"Expected active BGM Mid pocket carving, got diff={carve_diff}"
+
+    # 3. 4-tier VoxGlueV3ShardDataset (true_stem, studio_fx w/ voc_raw_dry_i16, pseudo_stereo, pseudo_mono)
+    #    + 3-tier weighted sampler + binary spatial gate on 0.65 stereo pseudo-stems in VoxGlueLoss.forward_moe
+    root = Path(__file__).resolve().parents[1]
+    cfg = VoxGlueConfig.from_yaml(root / "configs" / "voxglue_v4_general.yaml")
+    cfg.audio.window_frames = 50
+    cfg.audio.vocal_eq_pool_factor = 10
+    cfg.model.d_model = 64
+    cfg.model.n_heads = 4
+    cfg.model.n_blocks = 2
+    cfg.model.conv2d_channels = 8
+    n_win = cfg.audio.window_samples
+
+    v_st = torch.randn(2, n_win) * 0.08
+    v_raw_dry = torch.randn(n_win) * 0.07
+    v_df3 = torch.randn(n_win) * 0.07
+    b_st = torch.randn(2, n_win) * 0.08
+    m_st = v_st + b_st
+    windows = [
+        {
+            "track_uid": "musdb18hq/train/s1",
+            "is_true_stem": 1,
+            "source_tier": "true_stem",
+            "mix_i16": _float_to_i16(m_st),
+            "bgm_i16": _float_to_i16(b_st),
+            "voc_clean_i16": _float_to_i16(v_st),
+            "voc_df3_i16": _float_to_i16(v_df3),
+        },
+        {
+            "track_uid": "rawstems/Song_A",
+            "is_true_stem": 0,
+            "source_tier": "studio_fx",
+            "mix_i16": _float_to_i16(m_st),
+            "bgm_i16": _float_to_i16(b_st),
+            "voc_clean_i16": _float_to_i16(v_st),
+            "voc_raw_dry_i16": _float_to_i16(v_raw_dry),
+            "voc_df3_i16": _float_to_i16(v_df3),
+        },
+        {
+            "track_uid": "jamendo/stereo_1",
+            "is_true_stem": 0,
+            "source_tier": "pseudo_stereo",
+            "mix_i16": _float_to_i16(m_st),
+            "bgm_i16": _float_to_i16(b_st),
+            "voc_clean_i16": _float_to_i16(v_st),
+            "voc_df3_i16": _float_to_i16(v_df3),
+        },
+        {
+            "track_uid": "jamendo/legacy_mono_1",
+            "is_true_stem": 0,
+            "mix_i16": _float_to_i16(m_st),
+            "bgm_i16": _float_to_i16(b_st),
+            "voc_clean_i16": _float_to_i16(v_st[:1]),
+            "voc_df3_i16": _float_to_i16(v_df3),
+        },
+    ]
+    with tempfile.TemporaryDirectory(prefix="voxglue-v4-corpus-") as tmp:
+        sp = Path(tmp) / "shard_0082.pt"
+        torch.save({"windows": windows, "shard_idx": 82}, sp)
+        ds = VoxGlueV3ShardDataset(
+            [sp], vocal_profile="general", target_samples=n_win, deterministic=True
+        )
+        assert ds.tier_counts() == {"true_stem": 1, "studio_fx": 1, "pseudo_stereo": 1, "pseudo_mono": 1}
+        assert float(ds[0]["is_true_stem"]) == 1.0 and float(ds[0]["vocal_sup_weight"]) == 1.0
+        assert float(ds[1]["is_true_stem"]) == 0.0 and float(ds[1]["vocal_sup_weight"]) == 1.0
+        # studio_fx general item must load voc_raw_dry_i16 (distinct from voc_clean_i16 mean)
+        assert torch.allclose(ds[1]["vocal_mono"], _float_to_i16(v_raw_dry).float() / 32767.0, atol=1e-4)
+        assert float(ds[2]["is_true_stem"]) == 0.0 and abs(float(ds[2]["vocal_sup_weight"]) - 0.65) < 1e-6
+        assert float(ds[3]["is_true_stem"]) == 0.0 and float(ds[3]["vocal_sup_weight"]) == 0.0
+
+        # Stage-2B pure human stem filter still sees ONLY true_stem (1 item)
+        ds_s2 = VoxGlueV3ShardDataset([sp], vocal_profile="general", target_samples=n_win, true_stem_only=True, parent_dataset=ds)
+        assert len(ds_s2) == 1
+        sampler = ds.build_weighted_sampler(num_samples=16)
+        assert len(list(sampler)) == 16
+
+    # Verify stereo pseudo-stem (vocal_sup_weight=0.65) receives active spatial reverb gradients
+    m_small = build_voxglue_model(cfg).train()
+    e_small = VoxGlueFeatureExtractor(cfg.audio)
+    c_small = DiffVoxConsole(cfg, reverb_ir_sec=0.35)
+    crit = VoxGlueLoss(cfg.training.loss_weights, sample_rate_hz=sr)
+    vd_b = torch.randn(2, n_win) * 0.08
+    bs_b = torch.randn(2, 2, n_win) * 0.08
+    vt_b = torch.randn(2, 2, n_win) * 0.08
+    mt_b = bs_b + vt_b
+    feats = e_small.extract(vd_b, bs_b)
+
+    m_small.zero_grad(set_to_none=True)
+    pi, r_all, e_all, c_all, g_all = m_small.forward_all_experts(feats)
+    loss_st, _ = crit.forward_moe(
+        c_small, vd_b, bs_b, mt_b, vt_b, pi, r_all, e_all, c_all, g_all,
+        is_true_stem=torch.tensor([0.65, 0.0]), tau=0.35, use_checkpoint=False,
+    )
+    loss_st.backward()
+    max_sp_grad = max(float(exp.global_head[-1].bias.grad[6:8].abs().max().item()) for exp in m_small.experts)
+    assert max_sp_grad > 1e-6, f"0.65 stereo pseudo-stem failed to deliver spatial reverb grad: {max_sp_grad}"
+
+
 if __name__ == "__main__":
     test_feature_extractor_shapes_and_ref_mask()
     print("[PASS] test_feature_extractor_shapes_and_ref_mask")
@@ -1241,6 +1386,8 @@ if __name__ == "__main__":
     print("[PASS] test_v4_all_seven_issues_closed_loop")
     test_issue8_three_anchors_lufs_previews_and_level_invariance()
     print("[PASS] test_issue8_three_anchors_lufs_previews_and_level_invariance")
+    test_corpus_v4_zero_approval_expansion_and_dedup()
+    print("[PASS] test_corpus_v4_zero_approval_expansion_and_dedup")
     test_onnx_export_and_manifest_schema()
     print("[PASS] test_onnx_export_and_manifest_schema")
     print("ALL VOXGLUE SMOKE TESTS PASSED")

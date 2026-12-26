@@ -230,7 +230,8 @@ def run_v3_training(args: argparse.Namespace) -> None:
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(
         f"[voxglue.train_v3] pack={cfg.pack_id} arch={cfg.model.arch} params={n_params:,} "
-        f"stage1_windows={len(stage1_ds)} stage2_true_windows={len(stage2_ds)} val_windows={len(val_ds)}",
+        f"stage1_windows={len(stage1_ds)} tiers={stage1_ds.tier_counts()} "
+        f"stage2_true_windows={len(stage2_ds)} val_windows={len(val_ds)}",
         flush=True,
     )
 
@@ -367,7 +368,7 @@ def run_v3_training(args: argparse.Namespace) -> None:
                 v_tgt = batch["vocal_stereo"].to(device, non_blocking=True)
                 bgm_st = batch["bgm_stereo"].to(device, non_blocking=True)
                 mix_tgt = batch["mix_stereo"].to(device, non_blocking=True)
-                is_true = batch["is_true_stem"].to(device, non_blocking=True)
+                is_true = batch.get("vocal_sup_weight", batch["is_true_stem"]).to(device, non_blocking=True)
 
                 if gpu_varispeed:
                     v_mono, v_tgt, bgm_st, mix_tgt = apply_covariant_varispeed_batch(

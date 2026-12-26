@@ -544,7 +544,9 @@ class VoxGlueLoss(nn.Module):
             t_mask: torch.Tensor,
         ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
             if use_spatial_gate:
-                t_col = t_mask.unsqueeze(-1)
+                # Binary physical gate: keep 1.0x reverb send on any stereo-supervised item (t_mask > 0),
+                # and zero reverb send ONLY on mono-only legacy pseudo stems (t_mask == 0).
+                t_col = (t_mask > 0.0).to(dtype=g_p.dtype).unsqueeze(-1)
                 g_eff = torch.cat([g_p[:, :6], g_p[:, 6:8] * t_col, g_p[:, 8:]], dim=-1)
             else:
                 g_eff = g_p
