@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import torch
@@ -11,32 +12,61 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
 from voxglue.config import LossWeights
+from voxglue.dsp import build_log_freq_basis
 
 EPS = 1e-7
 
 
 class MultiResolutionSTFTLoss(nn.Module):
-    """Spectral convergence + log-magnitude L1 across multiple STFT resolutions."""
+    """Spectral convergence + log-magnitude L1 across multiple STFT resolutions.
+
+    When `perceptual_floor_db` is set (e.g. `-68.0` in `v4`, Issue #2), clamps log-magnitude
+    comparisons at a per-item perceptual masking floor relative to target RMS (`>= 1e-5`),
+    preventing `-120 dBFS` inaudible silent bins from penalizing natural diffuse reverb tails.
+    """
 
     def __init__(
         self,
         fft_sizes: tuple[int, ...] = (512, 1024, 2048, 4096),
         hop_divisor: int = 2,
+        perceptual_floor_db: float | None = None,
     ) -> None:
         super().__init__()
         self.fft_sizes = fft_sizes
         self.hop_divisor = hop_divisor
+        self.perceptual_floor_db = perceptual_floor_db
+        self._floor_scale = (
+            10.0 ** (float(perceptual_floor_db) / 20.0) if perceptual_floor_db is not None else 0.0
+        )
         for n_fft in fft_sizes:
             self.register_buffer(f"win_{n_fft}", torch.hann_window(n_fft), persistent=False)
 
-    @staticmethod
-    def _spec_loss(p_spec: torch.Tensor, t_spec: torch.Tensor) -> torch.Tensor:
+    def _perceptual_floor(self, t_mag: torch.Tensor, t_norm: torch.Tensor | None = None) -> torch.Tensor | None:
+        if self.perceptual_floor_db is None:
+            return None
+        n_elem = float(max(1, t_mag[0].numel()))
+        if t_norm is None:
+            t_norm = torch.linalg.vector_norm(t_mag.flatten(1), ord=2, dim=1)
+        rms = t_norm / math.sqrt(n_elem)
+        fl = (rms * self._floor_scale).clamp_min(1e-5)
+        view_shape = (t_mag.shape[0],) + (1,) * (t_mag.ndim - 1)
+        return fl.view(view_shape)
+
+    def _spec_loss(self, p_spec: torch.Tensor, t_spec: torch.Tensor) -> torch.Tensor:
         p_mag = torch.sqrt(p_spec.real.square() + p_spec.imag.square() + EPS)
         t_mag = torch.sqrt(t_spec.real.square() + t_spec.imag.square() + EPS)
         sc = torch.norm(t_mag - p_mag, p="fro", dim=(-2, -1)) / (
             torch.norm(t_mag, p="fro", dim=(-2, -1)) + EPS
         )
-        log_l1 = F.l1_loss(torch.log(p_mag + EPS), torch.log(t_mag + EPS), reduction="mean")
+        floor = self._perceptual_floor(t_mag)
+        if floor is not None:
+            log_l1 = F.l1_loss(
+                torch.log(torch.maximum(p_mag, floor)),
+                torch.log(torch.maximum(t_mag, floor)),
+                reduction="mean",
+            )
+        else:
+            log_l1 = F.l1_loss(torch.log(p_mag + EPS), torch.log(t_mag + EPS), reduction="mean")
         return sc.mean() + log_l1
 
     @staticmethod
@@ -45,6 +75,7 @@ class MultiResolutionSTFTLoss(nn.Module):
         t_mag: torch.Tensor,
         t_norm: torch.Tensor,
         t_log: torch.Tensor,
+        floor: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Per-item spectral convergence + log-magnitude L1 from precomputed target magnitudes.
 
@@ -52,7 +83,11 @@ class MultiResolutionSTFTLoss(nn.Module):
         """
         reduce_dims = tuple(range(1, p_mag.ndim))
         sc = torch.linalg.vector_norm((t_mag - p_mag).flatten(1), ord=2, dim=1) / (t_norm + EPS)
-        log_l1 = (torch.log(p_mag + EPS) - t_log).abs().mean(dim=reduce_dims)
+        if floor is not None:
+            p_log = torch.log(torch.maximum(p_mag, floor))
+        else:
+            p_log = torch.log(p_mag + EPS)
+        log_l1 = (p_log - t_log).abs().mean(dim=reduce_dims)
         return sc + log_l1
 
     def _compute_stft(self, x_flat: torch.Tensor, n_fft: int) -> torch.Tensor:
@@ -78,20 +113,32 @@ class MultiResolutionSTFTLoss(nn.Module):
             t_side_sp = 0.5 * (t_lr[:, 0] - t_lr[:, 1])
             t_mid_mag = torch.sqrt(t_mid_sp.real.square() + t_mid_sp.imag.square() + EPS)
             t_side_mag = torch.sqrt(t_side_sp.real.square() + t_side_sp.imag.square() + EPS)
-            cached.append(
-                {
-                    "n_fft": torch.tensor(n_fft),
-                    "lr_mag": t_mag,
-                    "lr_norm": torch.linalg.vector_norm(t_mag.flatten(1), ord=2, dim=1),
-                    "lr_log": torch.log(t_mag + EPS),
-                    "mid_mag": t_mid_mag,
-                    "mid_norm": torch.linalg.vector_norm(t_mid_mag.flatten(1), ord=2, dim=1),
-                    "mid_log": torch.log(t_mid_mag + EPS),
-                    "side_mag": t_side_mag,
-                    "side_norm": torch.linalg.vector_norm(t_side_mag.flatten(1), ord=2, dim=1),
-                    "side_log": torch.log(t_side_mag + EPS),
-                }
-            )
+
+            lr_norm = torch.linalg.vector_norm(t_mag.flatten(1), ord=2, dim=1)
+            mid_norm = torch.linalg.vector_norm(t_mid_mag.flatten(1), ord=2, dim=1)
+            side_norm = torch.linalg.vector_norm(t_side_mag.flatten(1), ord=2, dim=1)
+
+            lr_fl = self._perceptual_floor(t_mag, lr_norm)
+            mid_fl = self._perceptual_floor(t_mid_mag, mid_norm)
+            side_fl = self._perceptual_floor(t_side_mag, side_norm)
+
+            entry: dict[str, torch.Tensor] = {
+                "n_fft": torch.tensor(n_fft),
+                "lr_mag": t_mag,
+                "lr_norm": lr_norm,
+                "lr_log": torch.log(torch.maximum(t_mag, lr_fl)) if lr_fl is not None else torch.log(t_mag + EPS),
+                "mid_mag": t_mid_mag,
+                "mid_norm": mid_norm,
+                "mid_log": torch.log(torch.maximum(t_mid_mag, mid_fl)) if mid_fl is not None else torch.log(t_mid_mag + EPS),
+                "side_mag": t_side_mag,
+                "side_norm": side_norm,
+                "side_log": torch.log(torch.maximum(t_side_mag, side_fl)) if side_fl is not None else torch.log(t_side_mag + EPS),
+            }
+            if lr_fl is not None and mid_fl is not None and side_fl is not None:
+                entry["lr_floor"] = lr_fl
+                entry["mid_floor"] = mid_fl
+                entry["side_floor"] = side_fl
+            cached.append(entry)
         return cached
 
     def forward_stereo_and_mid_side_per_item(
@@ -109,15 +156,19 @@ class MultiResolutionSTFTLoss(nn.Module):
             p_lr = p_spec.view(bsz, 2, p_spec.shape[-2], p_spec.shape[-1])
             p_mag = torch.sqrt(p_lr.real.square() + p_lr.imag.square() + EPS)
             mix_total = mix_total + self._mag_loss_per_item(
-                p_mag, tgt["lr_mag"], tgt["lr_norm"], tgt["lr_log"]
+                p_mag, tgt["lr_mag"], tgt["lr_norm"], tgt["lr_log"], tgt.get("lr_floor")
             )
             p_mid_sp = 0.5 * (p_lr[:, 0] + p_lr[:, 1])
             p_side_sp = 0.5 * (p_lr[:, 0] - p_lr[:, 1])
             p_mid_mag = torch.sqrt(p_mid_sp.real.square() + p_mid_sp.imag.square() + EPS)
             p_side_mag = torch.sqrt(p_side_sp.real.square() + p_side_sp.imag.square() + EPS)
             ms_total = ms_total + 0.5 * (
-                self._mag_loss_per_item(p_mid_mag, tgt["mid_mag"], tgt["mid_norm"], tgt["mid_log"])
-                + self._mag_loss_per_item(p_side_mag, tgt["side_mag"], tgt["side_norm"], tgt["side_log"])
+                self._mag_loss_per_item(
+                    p_mid_mag, tgt["mid_mag"], tgt["mid_norm"], tgt["mid_log"], tgt.get("mid_floor")
+                )
+                + self._mag_loss_per_item(
+                    p_side_mag, tgt["side_mag"], tgt["side_norm"], tgt["side_log"], tgt.get("side_floor")
+                )
             )
         scale = float(len(self.fft_sizes))
         return mix_total / scale, ms_total / scale
@@ -136,7 +187,24 @@ class MultiResolutionSTFTLoss(nn.Module):
             p_lr = p_spec.view(bsz, 2, p_spec.shape[-2], p_spec.shape[-1])
             p_mag = torch.sqrt(p_lr.real.square() + p_lr.imag.square() + EPS)
             total = total + self._mag_loss_per_item(
-                p_mag, tgt["lr_mag"], tgt["lr_norm"], tgt["lr_log"]
+                p_mag, tgt["lr_mag"], tgt["lr_norm"], tgt["lr_log"], tgt.get("lr_floor")
+            )
+        return total / float(len(self.fft_sizes))
+
+    def forward_mid_per_item(
+        self,
+        pred_stereo: torch.Tensor,
+        cached_targets: list[dict[str, torch.Tensor]],
+    ) -> torch.Tensor:
+        """Per-item `(B,)` Mid-channel MR-STFT loss (phase-free vocal dry timbre supervision)."""
+        bsz = pred_stereo.shape[0]
+        p_mid = 0.5 * (pred_stereo[:, 0, :] + pred_stereo[:, 1, :]).float()
+        total = pred_stereo.new_zeros((bsz,), dtype=torch.float32)
+        for n_fft, tgt in zip(self.fft_sizes, cached_targets):
+            p_spec = self._compute_stft(p_mid, n_fft)
+            p_mag = torch.sqrt(p_spec.real.square() + p_spec.imag.square() + EPS)
+            total = total + self._mag_loss_per_item(
+                p_mag, tgt["mid_mag"], tgt["mid_norm"], tgt["mid_log"], tgt.get("mid_floor")
             )
         return total / float(len(self.fft_sizes))
 
@@ -245,14 +313,113 @@ def short_term_loudness_loss_per_item(
     return 0.5 * total
 
 
+class StereoSpaceEnvelopeLoss(nn.Module):
+    """Phase-invariant 16-band x ~85 ms coarse Mid/Side decay envelope loss (Issue #2).
+
+    Averages out fine-bin Rayleigh fluctuations of random-phase noise reverb carriers so
+    synthetic studio reverb learns authentic `er_send / reverb_send / rt60 / damp` values.
+    """
+
+    def __init__(
+        self,
+        sample_rate_hz: int = 48_000,
+        n_fft: int = 1024,
+        hop_length: int = 512,
+        num_bands: int = 16,
+    ) -> None:
+        super().__init__()
+        self.n_fft = n_fft
+        self.hop_length = hop_length
+        centers = torch.logspace(math.log10(100.0), math.log10(11000.0), num_bands).tolist()
+        basis = build_log_freq_basis(sample_rate_hz, n_fft, centers)
+        basis = basis / basis.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+        self.register_buffer("basis", basis.float(), persistent=False)
+        self.register_buffer("window", torch.hann_window(n_fft), persistent=False)
+
+    def _band_envs(self, stereo: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        mid = 0.5 * (stereo[:, 0, :] + stereo[:, 1, :]).float()
+        side = 0.5 * (stereo[:, 0, :] - stereo[:, 1, :]).float()
+        win = self.window.to(device=stereo.device, dtype=torch.float32)
+        basis = self.basis.to(device=stereo.device, dtype=torch.float32)
+        if mid.shape[-1] < self.n_fft:
+            pad = self.n_fft - mid.shape[-1]
+            mid = F.pad(mid, (0, pad))
+            side = F.pad(side, (0, pad))
+        sm = torch.stft(mid, self.n_fft, self.hop_length, window=win, return_complex=True)
+        ss = torch.stft(side, self.n_fft, self.hop_length, window=win, return_complex=True)
+        pm_spec = (sm.real.square() + sm.imag.square()) / float(self.n_fft)
+        ps_spec = (ss.real.square() + ss.imag.square()) / float(self.n_fft)
+        bm = torch.matmul(basis, pm_spec)  # (B, K, T)
+        bs = torch.matmul(basis, ps_spec)
+        if bm.shape[-1] >= 8:
+            bm = F.avg_pool1d(bm, kernel_size=8, stride=4)
+            bs = F.avg_pool1d(bs, kernel_size=8, stride=4)
+        return bm, bs
+
+    @torch.no_grad()
+    def precompute_targets(self, target_stereo: torch.Tensor) -> dict[str, torch.Tensor]:
+        tm, ts = self._band_envs(target_stereo)
+        ref_pow = tm.mean(dim=(1, 2), keepdim=True).clamp_min(1e-6)
+        fl = (ref_pow * 1e-5).clamp_min(1e-6)
+        return {
+            "log_m": torch.log(torch.maximum(tm, fl)),
+            "log_s": torch.log(torch.maximum(ts, fl)),
+            "floor": fl,
+        }
+
+    def forward_per_item(
+        self, pred_stereo: torch.Tensor, cached: dict[str, torch.Tensor]
+    ) -> torch.Tensor:
+        pm, ps = self._band_envs(pred_stereo)
+        fl = cached["floor"]
+        lm = (torch.log(torch.maximum(pm, fl)) - cached["log_m"]).abs().mean(dim=(1, 2))
+        ls = (torch.log(torch.maximum(ps, fl)) - cached["log_s"]).abs().mean(dim=(1, 2))
+        return 0.35 * lm + 0.65 * ls
+
+    def forward(self, pred_stereo: torch.Tensor, target_stereo: torch.Tensor) -> torch.Tensor:
+        return self.forward_per_item(pred_stereo, self.precompute_targets(target_stereo)).mean()
+
+
+def _automation_smoothness_per_item(
+    r_db: torch.Tensor,
+    c_db: torch.Tensor,
+    e_db: torch.Tensor,
+    curvature: bool = False,
+) -> torch.Tensor:
+    if not curvature:
+        return (
+            torch.diff(r_db, dim=1).abs().mean(dim=(1, 2))
+            + torch.diff(c_db, dim=1).abs().mean(dim=(1, 2))
+            + 0.5 * torch.diff(e_db, dim=1).abs().mean(dim=(1, 2))
+        )
+    # Issue #1/#3: 2nd-order curvature + slow-slope deadzone allows smooth phrase riding & Mid ducking
+    r_d1 = torch.diff(r_db, dim=1).abs()
+    r_sm = (
+        (torch.diff(r_db, n=2, dim=1).abs().mean(dim=(1, 2)) if r_db.shape[1] >= 3 else r_d1.mean(dim=(1, 2)))
+        + 0.25 * F.relu(r_d1 - 0.35).mean(dim=(1, 2))
+    )
+    c_d1 = torch.diff(c_db, dim=1).abs()
+    c_sm = (
+        (torch.diff(c_db, n=2, dim=1).abs().mean(dim=(1, 2)) if c_db.shape[1] >= 3 else c_d1.mean(dim=(1, 2)))
+        + 0.25 * F.relu(c_d1 - 0.30).mean(dim=(1, 2))
+    )
+    e_sm = 0.4 * torch.diff(e_db, dim=1).abs().mean(dim=(1, 2))
+    return r_sm + c_sm + e_sm
+
+
 class VoxGlueLoss(nn.Module):
-    """Combined MR-STFT + Mid/Side + Vocal + Loudness + Automation Smoothness loss (single & Soft-EM MoE)."""
+    """Combined MR-STFT + Mid/Side + Vocal + Loudness + Space + Automation Smoothness loss."""
 
     def __init__(self, weights: LossWeights | None = None, sample_rate_hz: int = 48_000) -> None:
         super().__init__()
         self.w = weights or LossWeights()
         self.sample_rate_hz = sample_rate_hz
-        self.mr_stft = MultiResolutionSTFTLoss()
+        self.mr_stft = MultiResolutionSTFTLoss(perceptual_floor_db=self.w.perceptual_floor_db)
+        self.space_env = (
+            StereoSpaceEnvelopeLoss(sample_rate_hz=sample_rate_hz)
+            if self.w.stereo_space_env > 0.0
+            else None
+        )
 
     def forward(
         self,
@@ -270,21 +437,33 @@ class VoxGlueLoss(nn.Module):
             vocal_target_stereo = vocal_target.unsqueeze(1).expand_as(vocal_wet_pred)
         else:
             vocal_target_stereo = vocal_target
-        voc_loss = self.mr_stft(vocal_wet_pred, vocal_target_stereo)
+
+        if self.space_env is not None:
+            p_mid = 0.5 * (vocal_wet_pred[:, 0, :] + vocal_wet_pred[:, 1, :])
+            t_mid = 0.5 * (vocal_target_stereo[:, 0, :] + vocal_target_stereo[:, 1, :])
+            voc_loss = self.mr_stft(p_mid, t_mid)
+            space_loss = self.space_env(vocal_wet_pred, vocal_target_stereo)
+        else:
+            voc_loss = self.mr_stft(vocal_wet_pred, vocal_target_stereo)
+            space_loss = mix_loss.new_zeros(())
 
         loud_loss = short_term_loudness_loss(mix_pred, mix_target, self.sample_rate_hz)
-
-        # Penalize jittery frame-to-frame automation curves
-        smooth_loss = (
-            torch.diff(rider_db, dim=1).abs().mean()
-            + torch.diff(bgm_mid_cut_db, dim=1).abs().mean()
-            + 0.5 * torch.diff(vocal_eq_db, dim=1).abs().mean()
+        voc_loud_loss = (
+            short_term_loudness_loss(vocal_wet_pred, vocal_target_stereo, self.sample_rate_hz)
+            if self.w.vocal_loudness > 0.0
+            else mix_loss.new_zeros(())
         )
+
+        smooth_loss = _automation_smoothness_per_item(
+            rider_db, bgm_mid_cut_db, vocal_eq_db, curvature=self.w.curvature_smoothness
+        ).mean()
 
         total = (
             self.w.mix_stft * mix_loss
             + self.w.mid_side_stft * ms_loss
             + self.w.vocal_stft * voc_loss
+            + self.w.vocal_loudness * voc_loud_loss
+            + self.w.stereo_space_env * space_loss
             + self.w.loudness * loud_loss
             + self.w.smoothness * smooth_loss
         )
@@ -296,6 +475,10 @@ class VoxGlueLoss(nn.Module):
             "loudness": float(loud_loss.detach().item()),
             "smooth": float(smooth_loss.detach().item()),
         }
+        if self.w.vocal_loudness > 0.0:
+            metrics["voc_loud"] = float(voc_loud_loss.detach().item())
+        if self.space_env is not None:
+            metrics["space_env"] = float(space_loss.detach().item())
         return total, metrics
 
     def forward_moe(
@@ -312,18 +495,14 @@ class VoxGlueLoss(nn.Module):
         global_all: torch.Tensor,
         *,
         is_true_stem: torch.Tensor | None = None,
+        bgm_cut_target_db: torch.Tensor | None = None,
         tau: float = 0.25,
         balance_weight: float = 0.03,
         min_resp: float = 0.0,
         use_checkpoint: bool = True,
         gate_pseudo_spatial: bool = False,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
-        """Memory-safe Soft-EM MoE surrogate loss across all M experts with dynamic pseudo-stem vocal masking.
-
-        Precomputes target STFT & loudness stats ONCE, checkpoints each expert's `DiffVoxConsole`
-        evaluation so peak VRAM on 14.6 GiB T4 stays `< 8.5 GiB`, masks `vocal_stft` to `0.0` for
-        separated pseudo-stem items (`is_true_stem == 0`), and returns `(loss, metrics_dict)`.
-        """
+        """Memory-safe Soft-EM MoE surrogate loss across all M experts with v3 & v4 perceptual terms."""
         bsz, num_experts = router_probs.shape
         device = mix_target.device
         if vocal_target.ndim == 2:
@@ -342,6 +521,18 @@ class VoxGlueLoss(nn.Module):
         cached_voc_targets = (
             self.mr_stft.precompute_stereo_targets(vocal_target_stereo) if has_any_true else None
         )
+        cached_voc_loud = (
+            precompute_loudness_targets(vocal_target_stereo, self.sample_rate_hz)
+            if self.w.vocal_loudness > 0.0
+            else None
+        )
+        cached_space_targets = (
+            self.space_env.precompute_targets(vocal_target_stereo)
+            if (self.space_env is not None and has_any_true)
+            else None
+        )
+        use_spatial_gate = bool(gate_pseudo_spatial or self.space_env is not None)
+        cut_tgt_f = bgm_cut_target_db.float() if (bgm_cut_target_db is not None and self.w.bgm_cut_aux > 0.0) else None
 
         def _eval_expert(
             v_in: torch.Tensor,
@@ -352,7 +543,7 @@ class VoxGlueLoss(nn.Module):
             g_p: torch.Tensor,
             t_mask: torch.Tensor,
         ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-            if gate_pseudo_spatial:
+            if use_spatial_gate:
                 t_col = t_mask.unsqueeze(-1)
                 g_eff = torch.cat([g_p[:, :6], g_p[:, 6:8] * t_col, g_p[:, 8:]], dim=-1)
             else:
@@ -361,7 +552,10 @@ class VoxGlueLoss(nn.Module):
             mix_l, ms_l = self.mr_stft.forward_stereo_and_mid_side_per_item(mix_p, cached_mix_targets)
             loud_l = short_term_loudness_loss_per_item(mix_p, cached_loud_targets, self.sample_rate_hz)
             if cached_voc_targets is not None:
-                if gate_pseudo_spatial:
+                if self.space_env is not None:
+                    # v4: phase-free Mid timbre MR-STFT + coarse StereoSpaceEnvelopeLoss
+                    voc_l = self.mr_stft.forward_mid_per_item(voc_wet, cached_voc_targets) * t_mask
+                elif gate_pseudo_spatial:
                     voc_lr, voc_ms = self.mr_stft.forward_stereo_and_mid_side_per_item(
                         voc_wet, cached_voc_targets
                     )
@@ -370,10 +564,8 @@ class VoxGlueLoss(nn.Module):
                     voc_l = self.mr_stft.forward_stereo_per_item(voc_wet, cached_voc_targets) * t_mask
             else:
                 voc_l = mix_l.new_zeros((bsz,))
-            smooth_l = (
-                torch.diff(r_db, dim=1).abs().mean(dim=(1, 2))
-                + torch.diff(c_db, dim=1).abs().mean(dim=(1, 2))
-                + 0.5 * torch.diff(e_db, dim=1).abs().mean(dim=(1, 2))
+            smooth_l = _automation_smoothness_per_item(
+                r_db, c_db, e_db, curvature=self.w.curvature_smoothness
             )
             tot_l = (
                 self.w.mix_stft * mix_l
@@ -382,6 +574,15 @@ class VoxGlueLoss(nn.Module):
                 + self.w.loudness * loud_l
                 + self.w.smoothness * smooth_l
             )
+            if cached_voc_loud is not None:
+                voc_loud_l = short_term_loudness_loss_per_item(voc_wet, cached_voc_loud, self.sample_rate_hz)
+                tot_l = tot_l + self.w.vocal_loudness * voc_loud_l
+            if cached_space_targets is not None and self.space_env is not None:
+                space_l = self.space_env.forward_per_item(voc_wet, cached_space_targets) * t_mask
+                tot_l = tot_l + self.w.stereo_space_env * space_l
+            if cut_tgt_f is not None:
+                cut_aux_l = (c_db - cut_tgt_f).abs().mean(dim=(1, 2))
+                tot_l = tot_l + self.w.bgm_cut_aux * cut_aux_l
             return tot_l, mix_l, ms_l, voc_l, loud_l, smooth_l
 
         v_f = vocal_dry.float()

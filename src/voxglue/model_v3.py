@@ -12,10 +12,10 @@ from voxglue.model import CrossStreamBlock, ExportSafeMultiHeadAttention
 
 
 class TimeFreq2DFrontend(nn.Module):
-    """2D time-frequency convolutional encoder over `(T, 64 ERB)` + scalar dynamics features.
+    """2D time-frequency convolutional encoder over `(T, C * F_erb)` + scalar dynamics features.
 
-    Explicitly captures vertical percussion transients, vocal harmonic vibrato slopes, and
-    horizontal pad formants before projecting into the shared `d_model` stream width.
+    Supports `in_channels=1` (vocal 64-ERB or legacy BGM) and `in_channels=2` (`v4` aligned
+    `Mid` + `Side` 48-ERB dual-channel 2D spectrogram with zero cross-seam convolution).
     """
 
     def __init__(
@@ -25,17 +25,22 @@ class TimeFreq2DFrontend(nn.Module):
         conv_ch: int,
         d_model: int,
         dropout: float,
+        in_channels: int = 1,
     ) -> None:
         super().__init__()
+        if erb_dim % in_channels != 0:
+            raise ValueError(f"erb_dim ({erb_dim}) must be divisible by in_channels ({in_channels})")
         self.erb_dim = erb_dim
         self.extra_dim = extra_dim
+        self.in_channels = int(in_channels)
+        self.erb_per_ch = erb_dim // self.in_channels
         self.conv = nn.Sequential(
-            nn.Conv2d(1, conv_ch, kernel_size=(3, 5), stride=(1, 2), padding=(1, 2)),
+            nn.Conv2d(self.in_channels, conv_ch, kernel_size=(3, 5), stride=(1, 2), padding=(1, 2)),
             nn.GELU(),
             nn.Conv2d(conv_ch, conv_ch, kernel_size=(3, 3), stride=(1, 2), padding=(1, 1)),
             nn.GELU(),
         )
-        pooled_f = ((erb_dim + 1) // 2 + 1) // 2  # 64 -> 32 -> 16
+        pooled_f = ((self.erb_per_ch + 1) // 2 + 1) // 2
         self.proj = nn.Linear(conv_ch * pooled_f + extra_dim, d_model)
         self.norm = nn.LayerNorm(d_model)
         self.drop = nn.Dropout(dropout)
@@ -43,7 +48,14 @@ class TimeFreq2DFrontend(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # x: (B, T, erb_dim + extra_dim)
         bsz, t_steps, _ = x.shape
-        spec = x[:, :, : self.erb_dim].unsqueeze(1)  # (B, 1, T, erb_dim)
+        if self.in_channels == 1:
+            spec = x[:, :, : self.erb_dim].unsqueeze(1)  # (B, 1, T, erb_dim)
+        else:
+            spec = (
+                x[:, :, : self.erb_dim]
+                .view(bsz, t_steps, self.in_channels, self.erb_per_ch)
+                .permute(0, 2, 1, 3)
+            )  # (B, 2, T, F_erb)
         extras = x[:, :, self.erb_dim :]  # (B, T, extra_dim)
         h = self.conv(spec)  # (B, C, T, F')
         h = h.permute(0, 2, 1, 3).reshape(bsz, t_steps, -1)
@@ -266,6 +278,7 @@ class VoxGlueMoENet(nn.Module):
         self.b_dim = a.bgm_feat_dim
         self.num_experts = max(2, int(m.num_experts))
         self.eq_pool = a.vocal_eq_pool_factor
+        self.infer_moe_tau = float(m.infer_moe_tau)
 
         # 2D time-frequency encoders over (64 ERB + scalar dynamics) for each stream
         self.v_enc = TimeFreq2DFrontend(
@@ -274,14 +287,17 @@ class VoxGlueMoENet(nn.Module):
             conv_ch=m.conv2d_channels,
             d_model=d,
             dropout=m.dropout,
+            in_channels=1,
         )
         b_erb_total = a.bgm_mid_erb_bands + a.bgm_side_erb_bands
+        b_in_ch = 2 if (a.feature_set == "v4" and a.bgm_mid_erb_bands == a.bgm_side_erb_bands) else 1
         self.b_enc = TimeFreq2DFrontend(
             erb_dim=b_erb_total,
             extra_dim=self.b_dim - b_erb_total,
             conv_ch=m.conv2d_channels,
             d_model=d,
             dropout=m.dropout,
+            in_channels=b_in_ch,
         )
 
         # Entry bidirectional cross-stream exchange
@@ -341,10 +357,9 @@ class VoxGlueMoENet(nn.Module):
             ]
         )
 
-    def forward_all_experts(
+    def _forward_core(
         self, features: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Runs shared trunk + router + all M experts, returning `(router_probs, rider_all, eq_all, cut_all, global_all)`."""
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         v_raw = features[:, :, : self.v_dim]
         b_raw = features[:, :, self.v_dim : self.v_dim + self.b_dim]
 
@@ -380,6 +395,7 @@ class VoxGlueMoENet(nn.Module):
             globs.append(g_p)
 
         return (
+            router_logits,
             router_probs,
             torch.stack(riders, dim=1),  # (B, M, T, 1)
             torch.stack(eqs, dim=1),     # (B, M, T_eq, 12)
@@ -387,13 +403,24 @@ class VoxGlueMoENet(nn.Module):
             torch.stack(globs, dim=1),   # (B, M, 10)
         )
 
+    def forward_all_experts(
+        self, features: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Runs shared trunk + router + all M experts, returning `(router_probs, rider_all, eq_all, cut_all, global_all)`."""
+        _, router_probs, riders, eqs, cuts, globs = self._forward_core(features)
+        return router_probs, riders, eqs, cuts, globs
+
     def forward(
         self, features: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Branchless ONNX opset-17 & CoreAI safe Top-1 inference returning standard 4 outputs."""
-        router_probs, riders, eqs, cuts, globs = self.forward_all_experts(features)
-        top1_idx = torch.argmax(router_probs, dim=-1)  # (B,)
-        mask = F.one_hot(top1_idx, num_classes=self.num_experts).to(dtype=riders.dtype)  # (B, M)
+        """Branchless ONNX opset-17 & CoreAI safe inference returning standard 4 bounded outputs."""
+        router_logits, router_probs, riders, eqs, cuts, globs = self._forward_core(features)
+        if self.infer_moe_tau > 0.0:
+            # Smooth temperature-sharpened convex combination (Issue #4: zero cross-window jumps)
+            mask = F.softmax(router_logits / self.infer_moe_tau, dim=-1).to(dtype=riders.dtype)
+        else:
+            top1_idx = torch.argmax(router_probs, dim=-1)  # (B,)
+            mask = F.one_hot(top1_idx, num_classes=self.num_experts).to(dtype=riders.dtype)  # (B, M)
 
         rider_db = (riders * mask.unsqueeze(-1).unsqueeze(-1)).sum(dim=1)
         vocal_eq_db = (eqs * mask.unsqueeze(-1).unsqueeze(-1)).sum(dim=1)

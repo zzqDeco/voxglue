@@ -29,6 +29,7 @@ class DryVocalDegrader(nn.Module):
         n_fft: int = 2048,
         hop_length: int = 512,
         profile: str = "general",
+        offset_span_db: float | None = None,
     ) -> None:
         super().__init__()
         if profile not in ("general", "dfnet3"):
@@ -37,6 +38,7 @@ class DryVocalDegrader(nn.Module):
         self.n_fft = n_fft
         self.hop_length = hop_length
         self.profile = profile
+        self.offset_span_db = offset_span_db
         freqs = torch.linspace(0.0, float(sample_rate_hz) * 0.5, n_fft // 2 + 1)
         self.register_buffer("freqs", freqs, persistent=False)
         self.register_buffer(
@@ -65,7 +67,11 @@ class DryVocalDegrader(nn.Module):
         phase1 = torch.empty(bsz, 1, device=device, dtype=dtype).uniform_(0.0, 2.0 * math.pi)
         phase2 = torch.empty(bsz, 1, device=device, dtype=dtype).uniform_(0.0, 2.0 * math.pi)
         amp_db = torch.empty(bsz, 1, device=device, dtype=dtype).uniform_(0.0, 4.5 if is_df3 else 5.0)
-        offset_span = 7.0 if is_df3 else 8.0
+        offset_span = (
+            float(self.offset_span_db)
+            if self.offset_span_db is not None
+            else (7.0 if is_df3 else 8.0)
+        )
         offset_db = torch.empty(bsz, 1, device=device, dtype=dtype).uniform_(-offset_span, offset_span)
         drift_db = offset_db + amp_db * (
             0.65 * torch.sin(2.0 * math.pi * freq1 * t + phase1)
@@ -176,35 +182,76 @@ def apply_covariant_gain_aug(
 
 
 @torch.no_grad()
+def apply_covariant_headroom_aug(
+    vocal_mono: torch.Tensor,
+    vocal_target_stereo: torch.Tensor,
+    bgm_stereo: torch.Tensor,
+    mix_target: torch.Tensor,
+    min_db: float,
+    max_db: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Scales ALL 4 stems identically to create symmetric headroom without vocal/BGM ratio bias.
+
+    Because `vocal_mono` scales together with `(vocal_target_stereo, bgm_stereo, mix_target)`,
+    `E[vocal_mono / vocal_target] == 1.0` strictly (zero negative gain bias), while lowering
+    baseline peaks so subsequent symmetric `±9.5 dB` vocal level perturbations avoid asymmetric
+    `0.98` full-scale peak clipping.
+    """
+    lo = min(float(min_db), float(max_db))
+    hi = max(float(min_db), float(max_db))
+    if lo == 0.0 and hi == 0.0:
+        return vocal_mono, vocal_target_stereo, bgm_stereo, mix_target
+    joint_db = torch.empty(
+        bgm_stereo.shape[0], 1, 1, device=bgm_stereo.device, dtype=bgm_stereo.dtype
+    ).uniform_(lo, hi)
+    raw_scale = torch.pow(10.0, joint_db / 20.0)
+    mix_peak = mix_target.abs().amax(dim=(1, 2), keepdim=True).clamp_min(1e-4)
+    max_scale = (0.98 / mix_peak).clamp_min(1.0)
+    joint_scale = torch.minimum(raw_scale, max_scale)
+    return (
+        vocal_mono * joint_scale.squeeze(1),
+        vocal_target_stereo * joint_scale,
+        bgm_stereo * joint_scale,
+        mix_target * joint_scale,
+    )
+
+
+@torch.no_grad()
 def apply_bgm_mid_masking_aug(
     bgm_stereo: torch.Tensor,
     vocal_mono: torch.Tensor,
     console: Any,
     max_boost_db: float,
     prob: float = 0.30,
-) -> torch.Tensor:
+    return_target: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Applies vocal-activity-gated minimum-phase Mid-presence congestion to `bgm_stereo`.
 
     Uses `console._apply_min_phase_band_eq` with `console.bgm_cut_{real,imag}_basis` in reverse
     (`+syn_boost_db`) so `DiffVoxConsole`'s dynamic Mid carver (`-bgm_mid_cut_db`) is its exact
     minimum-phase inverse while leaving the Side channel untouched and keeping silent-vocal
-    frames at `0 dB` (preserving the broadband loudness anchor).
+    frames at `0 dB` (preserving the broadband loudness anchor). When `return_target=True`,
+    returns `(bgm_out, syn_cut_target_db)` of shape `(B, T_frames, K)` for direct auxiliary
+    supervision (`0.0` on clean studio items, `syn_boost_db` on Mid-congested karaoke items).
     """
-    if max_boost_db <= 0.0 or prob <= 0.0:
-        return bgm_stereo
     bsz, _, n_samples = bgm_stereo.shape
     device = bgm_stereo.device
+    hop = int(console.hop_length)
+    t_frames = max(1, n_samples // hop)
+    num_bands = int(console.bgm_cut_real_basis.shape[0])
+    target_cut_db = bgm_stereo.new_zeros((bsz, t_frames, num_bands), dtype=torch.float32)
+
+    if max_boost_db <= 0.0 or prob <= 0.0:
+        return (bgm_stereo, target_cut_db) if return_target else bgm_stereo
     sel = torch.rand(bsz, device=device) < float(prob)
     if not bool(sel.any().item()):
-        return bgm_stereo
+        return (bgm_stereo, target_cut_db) if return_target else bgm_stereo
 
     idx = sel.nonzero(as_tuple=True)[0]
     bgm_sub = bgm_stereo[idx]
     voc_sub = vocal_mono[idx]
     b_sub = int(idx.shape[0])
 
-    hop = int(console.hop_length)
-    t_frames = max(1, n_samples // hop)
     v_pow = voc_sub.float().square().unsqueeze(1)
     env = F.avg_pool1d(v_pow, kernel_size=hop * 2, stride=hop, padding=hop)[..., :t_frames].sqrt()
     env = F.avg_pool1d(env, kernel_size=15, stride=1, padding=7)[..., :t_frames]
@@ -212,7 +259,6 @@ def apply_bgm_mid_masking_aug(
     env_clean = (env - 1e-4).clamp_min(0.0)
     act = (env_clean / (0.35 * ref + env_clean + EPS)).clamp(0.0, 1.0).transpose(1, 2)  # (B_sub, T, 1)
 
-    num_bands = int(console.bgm_cut_real_basis.shape[0])
     k_grid = torch.arange(num_bands, device=device, dtype=torch.float32).view(1, 1, num_bands)
     hi_center = max(0.6, float(max(1, num_bands - 1)) - 0.5)
     center_k = torch.empty(b_sub, 1, 1, device=device, dtype=torch.float32).uniform_(0.5, hi_center)
@@ -225,19 +271,36 @@ def apply_bgm_mid_masking_aug(
 
     bgm_mid = 0.5 * (bgm_sub[:, 0, :] + bgm_sub[:, 1, :])
     bgm_side = 0.5 * (bgm_sub[:, 0, :] - bgm_sub[:, 1, :])
+    hop_eq = (int(console.n_fft) // 4) if int(getattr(console, "console_version", 1)) >= 4 else hop
     bgm_mid_boosted = console._apply_min_phase_band_eq(
         bgm_mid,
         syn_boost_db.to(dtype=bgm_mid.dtype),
         console.bgm_cut_real_basis,
         console.bgm_cut_imag_basis,
+        hop_length=hop_eq,
     )
+    # Mild low-crest karaoke density cue on Mid ONLY during active singing (preserving RMS anchor)
+    if int(getattr(console, "console_version", 1)) >= 4:
+        mid_rms = bgm_mid_boosted.float().square().mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-4)
+        drive = 1.65 / (mid_rms * 3.2).clamp_min(1e-3)
+        comp_mid = torch.tanh(bgm_mid_boosted.float() * drive) / drive
+        comp_rms = comp_mid.square().mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-4)
+        comp_mid = comp_mid * (mid_rms / comp_rms)
+        act_audio = F.interpolate(
+            act.transpose(1, 2), size=n_samples, mode="linear", align_corners=True
+        ).squeeze(1)
+        bgm_mid_boosted = (
+            bgm_mid_boosted.float() * (1.0 - 0.5 * act_audio) + comp_mid * (0.5 * act_audio)
+        ).to(dtype=bgm_mid.dtype)
+
     bgm_sub_out = torch.stack([bgm_mid_boosted + bgm_side, bgm_mid_boosted - bgm_side], dim=1)
     pk = bgm_sub_out.abs().amax(dim=(1, 2), keepdim=True).clamp_min(1e-4)
     bgm_sub_out = torch.where(pk > 0.98, bgm_sub_out * (0.98 / pk), bgm_sub_out)
 
     out = bgm_stereo.clone()
     out[idx] = bgm_sub_out
-    return out
+    target_cut_db[idx] = syn_boost_db
+    return (out, target_cut_db) if return_target else out
 
 
 @torch.no_grad()

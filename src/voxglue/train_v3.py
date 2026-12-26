@@ -24,6 +24,7 @@ from voxglue.degradation import (
     DryVocalDegrader,
     apply_bgm_mid_masking_aug,
     apply_covariant_gain_aug,
+    apply_covariant_headroom_aug,
     apply_covariant_varispeed_batch,
 )
 from voxglue.dsp import DiffVoxConsole
@@ -208,7 +209,15 @@ def run_v3_training(args: argparse.Namespace) -> None:
     )
 
     extractor = VoxGlueFeatureExtractor(cfg.audio).to(device)
-    degrader = DryVocalDegrader(sample_rate_hz=cfg.audio.sample_rate_hz, profile=cfg.training.vocal_profile).to(device)
+    train_degrader = DryVocalDegrader(
+        sample_rate_hz=cfg.audio.sample_rate_hz,
+        profile=cfg.training.vocal_profile,
+        offset_span_db=cfg.training.vocal_offset_span_db,
+    ).to(device)
+    val_degrader = DryVocalDegrader(
+        sample_rate_hz=cfg.audio.sample_rate_hz,
+        profile=cfg.training.vocal_profile,
+    ).to(device)
     model = build_voxglue_model(cfg).to(device)
     console = DiffVoxConsole(cfg).to(device)
     criterion = VoxGlueLoss(cfg.training.loss_weights, sample_rate_hz=cfg.audio.sample_rate_hz).to(device)
@@ -341,7 +350,16 @@ def run_v3_training(args: argparse.Namespace) -> None:
                         deterministic=False,
                     )
 
-                if cfg.training.bgm_gain_aug_db > 0.0 or (
+                if cfg.training.covariant_headroom_min_db < 0.0:
+                    v_mono, v_tgt, bgm_st, mix_tgt = apply_covariant_headroom_aug(
+                        v_mono,
+                        v_tgt,
+                        bgm_st,
+                        mix_tgt,
+                        cfg.training.covariant_headroom_min_db,
+                        cfg.training.bgm_gain_aug_db,
+                    )
+                elif cfg.training.bgm_gain_aug_db > 0.0 or (
                     cfg.training.bgm_gain_min_db is not None and cfg.training.bgm_gain_min_db < 0.0
                 ):
                     bgm_st, v_tgt, mix_tgt = apply_covariant_gain_aug(
@@ -351,18 +369,18 @@ def run_v3_training(args: argparse.Namespace) -> None:
                         cfg.training.bgm_gain_aug_db,
                         min_db=cfg.training.bgm_gain_min_db,
                     )
-                vocal_dry = degrader(v_mono)
-                bgm_in = (
-                    apply_bgm_mid_masking_aug(
+                vocal_dry = train_degrader(v_mono)
+                if cfg.training.bgm_mid_mask_aug_db > 0.0:
+                    bgm_in, bgm_cut_tgt = apply_bgm_mid_masking_aug(
                         bgm_st,
                         vocal_dry,
                         console,
                         cfg.training.bgm_mid_mask_aug_db,
                         prob=cfg.training.bgm_mid_mask_prob,
+                        return_target=True,
                     )
-                    if cfg.training.bgm_mid_mask_aug_db > 0.0
-                    else bgm_st
-                )
+                else:
+                    bgm_in, bgm_cut_tgt = bgm_st, None
                 features = extractor.extract(vocal_dry, bgm_in)
 
                 optimizer.zero_grad(set_to_none=True)
@@ -386,6 +404,7 @@ def run_v3_training(args: argparse.Namespace) -> None:
                         c_all,
                         g_all,
                         is_true_stem=is_true,
+                        bgm_cut_target_db=bgm_cut_tgt,
                         tau=tau,
                         balance_weight=cfg.training.moe_balance_weight,
                         min_resp=min_resp,
@@ -411,6 +430,7 @@ def run_v3_training(args: argparse.Namespace) -> None:
                         c_all,
                         g_all,
                         is_true_stem=is_true,
+                        bgm_cut_target_db=bgm_cut_tgt,
                         tau=tau,
                         balance_weight=cfg.training.moe_balance_weight,
                         min_resp=min_resp,
@@ -461,15 +481,24 @@ def run_v3_training(args: argparse.Namespace) -> None:
                             deterministic=True,
                         )
 
-                    vocal_dry = degrader(v_mono)
+                    vocal_dry = val_degrader(v_mono)
                     features = extractor.extract(vocal_dry, bgm_st)
-                    pi, r_all, e_all, c_all, g_all = model.forward_all_experts(features)
-                    top1 = torch.argmax(pi, dim=-1)
-                    b_idx = torch.arange(pi.shape[0], device=pi.device)
-                    r_db = r_all[b_idx, top1]
-                    e_db = e_all[b_idx, top1]
-                    c_db = c_all[b_idx, top1]
-                    g_p = g_all[b_idx, top1]
+                    router_logits, pi, r_all, e_all, c_all, g_all = model._forward_core(features)
+                    if cfg.model.infer_moe_tau > 0.0:
+                        w_inf = torch.softmax(
+                            router_logits / float(cfg.model.infer_moe_tau), dim=-1
+                        ).to(dtype=r_all.dtype)
+                        r_db = (r_all * w_inf.unsqueeze(-1).unsqueeze(-1)).sum(dim=1)
+                        e_db = (e_all * w_inf.unsqueeze(-1).unsqueeze(-1)).sum(dim=1)
+                        c_db = (c_all * w_inf.unsqueeze(-1).unsqueeze(-1)).sum(dim=1)
+                        g_p = (g_all * w_inf.unsqueeze(-1)).sum(dim=1)
+                    else:
+                        top1 = torch.argmax(pi, dim=-1)
+                        b_idx = torch.arange(pi.shape[0], device=pi.device)
+                        r_db = r_all[b_idx, top1]
+                        e_db = e_all[b_idx, top1]
+                        c_db = c_all[b_idx, top1]
+                        g_p = g_all[b_idx, top1]
                     mix_pred, voc_wet, _ = console(
                         vocal_dry.float(), bgm_st.float(), r_db.float(), e_db.float(), c_db.float(), g_p.float()
                     )

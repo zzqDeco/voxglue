@@ -88,23 +88,39 @@ class VoxGlueFeatureExtractor(nn.Module):
             build_erb_filterbank(self.cfg.sample_rate_hz, self.cfg.n_fft, self.cfg.bgm_mid_erb_bands),
             persistent=False,
         )
+        side_f_min = 50.0 if self.cfg.feature_set == "v4" else 80.0
         self.register_buffer(
             "erb_fb_16",
             build_erb_filterbank(
                 self.cfg.sample_rate_hz,
                 self.cfg.n_fft,
                 self.cfg.bgm_side_erb_bands,
-                f_min=80.0,
+                f_min=side_f_min,
             ),
             persistent=False,
         )
 
-        # Lightweight spectral-peak log-F0 index grid (70 Hz .. 1100 Hz) for vocal pitch cue.
+        # Lightweight spectral-peak / subharmonic log-F0 index grid (70 Hz .. 1100 Hz) + sibilance band
         freqs = torch.linspace(0.0, float(self.cfg.sample_rate_hz) * 0.5, self.cfg.n_freqs)
         f0_mask = (freqs >= 70.0) & (freqs <= 1100.0)
         self.register_buffer("f0_mask", f0_mask, persistent=False)
         log_f0 = torch.log2(freqs[f0_mask].clamp_min(1.0) / 55.0) / math.log2(1100.0 / 55.0)
         self.register_buffer("log_f0_grid", log_f0.clamp(0.0, 1.0), persistent=False)
+
+        f0_freqs = freqs[f0_mask]
+        bin_hz = float(self.cfg.sample_rate_hz) / float(self.cfg.n_fft)
+        max_bin = self.cfg.n_freqs - 1
+        self.register_buffer(
+            "f0_idx1", torch.round(f0_freqs / bin_hz).long().clamp(0, max_bin), persistent=False
+        )
+        self.register_buffer(
+            "f0_idx2", torch.round((2.0 * f0_freqs) / bin_hz).long().clamp(0, max_bin), persistent=False
+        )
+        self.register_buffer(
+            "f0_idx3", torch.round((3.0 * f0_freqs) / bin_hz).long().clamp(0, max_bin), persistent=False
+        )
+        sib_mask = (freqs >= 5200.0) & (freqs <= 10500.0)
+        self.register_buffer("sib_mask", sib_mask, persistent=False)
 
     def _stft_power(self, mono: torch.Tensor) -> torch.Tensor:
         """Computes STFT power spectrogram of shape `(B, T, n_freqs)`."""
@@ -161,6 +177,39 @@ class VoxGlueFeatureExtractor(nn.Module):
         f0_norm = self.log_f0_grid.to(device=vocal_power.device, dtype=vocal_power.dtype)[peak_idx]
         return f0_norm * voicing, voicing
 
+    def _fast_pitch_voicing_and_sibilance_v4(
+        self, vocal_power: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Subharmonic-weighted F0 salience (Issue #7.2) + 5.2-10.5 kHz sibilance ratio."""
+        idx1 = self.f0_idx1.to(device=vocal_power.device)
+        idx2 = self.f0_idx2.to(device=vocal_power.device)
+        idx3 = self.f0_idx3.to(device=vocal_power.device)
+        # 3-bin harmonic tolerance compensates integer-bin rounding of 2*f and 3*f at n_fft=2048
+        bsz, t_steps, n_freqs = vocal_power.shape
+        h_pow = F.max_pool1d(
+            vocal_power.reshape(bsz * t_steps, 1, n_freqs), kernel_size=3, stride=1, padding=1
+        ).view(bsz, t_steps, n_freqs)
+        sal = (
+            vocal_power[:, :, idx1]
+            + 0.65 * h_pow[:, :, idx2]
+            + 0.45 * h_pow[:, :, idx3]
+        )
+        total_energy = vocal_power.sum(dim=-1, keepdim=True).clamp_min(EPS)
+        band_energy = vocal_power[:, :, self.f0_mask].sum(dim=-1, keepdim=True)
+        peak_val, peak_idx = sal.max(dim=-1, keepdim=True)
+        peak_ratio = (peak_val / (sal.mean(dim=-1, keepdim=True) + EPS)).clamp(1.0, 64.0)
+        band_share = (band_energy / total_energy).clamp(0.0, 1.0)
+        energy_gate = torch.sigmoid((10.0 * torch.log10(total_energy) + 52.0) / 5.0)
+        voicing = (
+            torch.sigmoid((peak_ratio - 4.0) / 2.5) * torch.sqrt(band_share) * energy_gate
+        ).clamp(0.0, 1.0)
+        f0_norm = self.log_f0_grid.to(device=vocal_power.device, dtype=vocal_power.dtype)[peak_idx]
+
+        sib_pow = vocal_power[:, :, self.sib_mask].sum(dim=-1, keepdim=True)
+        sib_db = 10.0 * torch.log10((sib_pow / total_energy).clamp_min(1e-6))
+        v_sib = ((sib_db + 12.0) / 12.0).clamp(-1.0, 1.0) * energy_gate
+        return f0_norm * voicing, voicing, v_sib
+
     def _reverb_tail_ratio(self, ref_rms_norm: torch.Tensor) -> torch.Tensor:
         """Estimates rolling late-to-early energy ratio as a room/reverb tail cue."""
         # ref_rms_norm: (B, T, 1) -> linear proxy via exp
@@ -178,14 +227,17 @@ class VoxGlueFeatureExtractor(nn.Module):
         bgm_stereo: torch.Tensor,
         ref_vocal_mono: torch.Tensor | None = None,
         has_ref: torch.Tensor | None = None,
+        track_anchors: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """Builds input features `(B, T, 200)` for `VoxGlueNet`.
+        """Builds input features `(B, T, total_feat_dim)` for `VoxGlueNet` / `VoxGlueMoENet`.
 
         Args:
             vocal_mono: `(B, N)` mono dry vocal at `sample_rate_hz`.
             bgm_stereo: `(B, 2, N)` stereo accompaniment at `sample_rate_hz`.
             ref_vocal_mono: optional `(B, N)` reference vocal residual from the same song.
             has_ref: optional `(B,)` or `(B, 1)` binary mask (`1.0` = use reference, `0.0` = blind).
+            track_anchors: optional `(track_v_p90_norm, track_b_p75_norm)` tensors `(B,)` for `v4`
+                full-song macro context anchoring (Issue #5).
         """
         if vocal_mono.ndim == 1:
             vocal_mono = vocal_mono.unsqueeze(0)
@@ -201,14 +253,12 @@ class VoxGlueFeatureExtractor(nn.Module):
         erb48 = self.erb_fb_48.to(device=device, dtype=dtype)
         erb16 = self.erb_fb_16.to(device=device, dtype=dtype)
 
-        # 1. Dry vocal features (68 dims)
+        # 1. Dry vocal features (68 dims for v3; 71 dims for v4)
         v_power = self._stft_power(vocal_mono)
         v_erb = _power_to_norm_db(torch.matmul(v_power, erb64))
         v_rms, v_crest = self._frame_rms_and_crest(vocal_mono, target_frames)
-        v_f0, v_conf = self._fast_pitch_and_voicing(v_power)
-        v_feat = torch.cat([v_erb, v_rms, v_crest, v_f0, v_conf], dim=-1)
 
-        # 2. Accompaniment Mid/Side features (66 dims)
+        # 2. Accompaniment Mid/Side features (66 dims for v3; 100 dims aligned 2-ch ERB for v4)
         bgm_mid = 0.5 * (bgm_stereo[:, 0, :] + bgm_stereo[:, 1, :])
         bgm_side = 0.5 * (bgm_stereo[:, 0, :] - bgm_stereo[:, 1, :])
         b_mid_power = self._stft_power(bgm_mid)
@@ -216,7 +266,26 @@ class VoxGlueFeatureExtractor(nn.Module):
         b_mid_erb = _power_to_norm_db(torch.matmul(b_mid_power, erb48))
         b_side_erb = _power_to_norm_db(torch.matmul(b_side_power, erb16))
         b_rms, b_crest = self._frame_rms_and_crest(bgm_mid, target_frames)
-        b_feat = torch.cat([b_mid_erb, b_side_erb, b_rms, b_crest], dim=-1)
+
+        if self.cfg.feature_set == "v4":
+            v_f0, v_conf, v_sib = self._fast_pitch_voicing_and_sibilance_v4(v_power)
+            if track_anchors is not None:
+                v_p90 = track_anchors[0].to(device=device, dtype=dtype).view(bsz, 1, 1)
+                b_p75 = track_anchors[1].to(device=device, dtype=dtype).view(bsz, 1, 1)
+            else:
+                v_p90 = torch.quantile(v_rms.float(), 0.90, dim=1, keepdim=True).to(dtype=dtype)
+                b_p75 = torch.quantile(b_rms.float(), 0.75, dim=1, keepdim=True).to(dtype=dtype)
+            v_p90_seq = v_p90.expand(bsz, target_frames, 1)
+            v_rel = (v_rms - v_p90_seq).clamp(-2.0, 2.0)
+            v_feat = torch.cat([v_erb, v_rms, v_crest, v_f0, v_conf, v_sib, v_p90_seq, v_rel], dim=-1)
+
+            b_side_rms, _ = self._frame_rms_and_crest(bgm_side, target_frames)
+            b_rel = (b_rms - b_p75.expand(bsz, target_frames, 1)).clamp(-2.0, 2.0)
+            b_feat = torch.cat([b_mid_erb, b_side_erb, b_rms, b_crest, b_side_rms, b_rel], dim=-1)
+        else:
+            v_f0, v_conf = self._fast_pitch_and_voicing(v_power)
+            v_feat = torch.cat([v_erb, v_rms, v_crest, v_f0, v_conf], dim=-1)
+            b_feat = torch.cat([b_mid_erb, b_side_erb, b_rms, b_crest], dim=-1)
 
         # 3. Optional reference vocal features (66 dims) with strict zeroing when absent
         if not self.cfg.use_ref_stream:

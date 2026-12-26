@@ -869,6 +869,169 @@ def test_v3_1_zero_mean_rider_mid_mask_and_spatial_gate() -> None:
     assert max_spatial_grad > 1e-6, f"True stem produced near-zero spatial grad: {max_spatial_grad}"
 
 
+def test_v4_all_seven_issues_closed_loop() -> None:
+    from voxglue.degradation import apply_bgm_mid_masking_aug, apply_covariant_headroom_aug
+    from voxglue.inference import render_full_track
+    from voxglue.losses import StereoSpaceEnvelopeLoss, _automation_smoothness_per_item
+
+    root = Path(__file__).resolve().parents[1]
+    cfg = VoxGlueConfig.from_yaml(root / "configs" / "voxglue_v4_dfnet3.yaml")
+    cfg_gen = VoxGlueConfig.from_yaml(root / "configs" / "voxglue_v4_general.yaml")
+    assert cfg.pack_id == "mix-voxglue-dfnet3-v4" and cfg.version == "0.4.0"
+    assert cfg_gen.pack_id == "mix-voxglue-v4" and cfg_gen.version == "0.4.0"
+    assert cfg.audio.feature_set == "v4" and cfg.audio.total_feat_dim == 171
+    assert cfg.model.arch == "v4_moe" and cfg.model.infer_moe_tau == 0.12 and cfg.model.console_version == 4
+
+    # Issue #1: zero-bias 4-stem headroom scaling + curvature smoothness zero penalty on gentle ramp
+    torch.manual_seed(11)
+    v_m = torch.randn(3, 4096) * 0.25
+    v_s = torch.stack([v_m, v_m], dim=1)
+    b_s = torch.randn(3, 2, 4096) * 0.20
+    m_s = v_s + b_s
+    vm_h, vs_h, bs_h, ms_h = apply_covariant_headroom_aug(v_m, v_s, b_s, m_s, min_db=-4.5, max_db=1.5)
+    assert torch.allclose(ms_h, vs_h + bs_h, atol=1e-5)
+    for i in range(3):
+        rv = float(vm_h[i].abs().mean() / v_m[i].abs().mean())
+        rt = float(vs_h[i].abs().mean() / v_s[i].abs().mean())
+        assert abs(rv - rt) < 1e-5, f"4-stem headroom broke vocal-to-target ratio: {rv} vs {rt}"
+
+    ramp = torch.linspace(-2.0, 2.0, 100).view(1, 100, 1)  # 0.04 dB/frame <= 0.35 dB/frame
+    z_c = torch.zeros(1, 100, 8)
+    z_e = torch.zeros(1, 5, 12)
+    curv_ramp = _automation_smoothness_per_item(ramp, z_c, z_e, curvature=True)
+    assert float(curv_ramp.item()) < 1e-5, f"Smooth ramp penalized by curvature smoothness: {curv_ramp}"
+
+    # Issue #2: StereoSpaceEnvelopeLoss global minimum near true wet reverb (~0.16) vs dry 0.00
+    sr = 48_000
+    n_sp = sr * 2
+    t = torch.arange(n_sp, dtype=torch.float32) / sr
+    v_tone = (0.18 * torch.sin(2.0 * 3.14159265 * 240.0 * t) + 0.09 * torch.sin(2.0 * 3.14159265 * 480.0 * t))
+    v_tone[int(1.2 * sr) :] = 0.0
+    v_tone = v_tone.unsqueeze(0)
+    console_v4 = DiffVoxConsole(cfg, reverb_ir_sec=0.8).eval()
+    gen = torch.Generator().manual_seed(555)
+    ir_l = torch.randn(int(0.8 * sr), generator=gen) * torch.exp(-6.907755 * torch.arange(int(0.8 * sr)) / (sr * 0.7))
+    ir_r = torch.randn(int(0.8 * sr), generator=gen) * torch.exp(-6.907755 * torch.arange(int(0.8 * sr)) / (sr * 0.7))
+    ir_l, ir_r = ir_l / ir_l.norm(), ir_r / ir_r.norm()
+    nc = 1 << (n_sp + ir_l.shape[0] - 1).bit_length()
+    vf = torch.fft.rfft(v_tone, n=nc)
+    wl = torch.fft.irfft(vf * torch.fft.rfft(ir_l, n=nc), n=nc)[:, :n_sp]
+    wr = torch.fft.irfft(vf * torch.fft.rfft(ir_r, n=nc), n=nc)[:, :n_sp]
+    v_wet_tgt = torch.stack([v_tone[0] + 0.16 * wl[0], v_tone[0] + 0.16 * wr[0]], dim=0).unsqueeze(0)
+    sp_loss = StereoSpaceEnvelopeLoss(sr)
+    with torch.no_grad():
+        act0 = torch.zeros(1, n_sp // console_v4.env_hop)
+        l_dry = float(sp_loss(console_v4._apply_space_and_duck(v_tone, act0, torch.tensor([0.0]), torch.tensor([0.0]), torch.tensor([0.7]), torch.tensor([0.8])), v_wet_tgt))
+        l_wet = float(sp_loss(console_v4._apply_space_and_duck(v_tone, act0, torch.tensor([0.0]), torch.tensor([0.16]), torch.tensor([0.7]), torch.tensor([0.8])), v_wet_tgt))
+    assert l_wet < l_dry * 0.5, f"StereoSpaceEnvelopeLoss did not prefer wet reverb: dry={l_dry:.3f}, wet={l_wet:.3f}"
+
+    # Issue #6 & #7.3: v4 bus-glue 0.000 dB idle gain, de-esser attenuates 7 kHz sibilant & spares 300 Hz vowel, 75% OLA identity
+    quiet_st = torch.randn(1, 2, sr) * 0.03  # ~ -30 dBFS (well below -13.5 dBFS threshold)
+    with torch.no_grad():
+        glued_q = console_v4._apply_bus_glue(quiet_st)
+        ratio_db = float(20.0 * torch.log10(glued_q.pow(2).mean().sqrt() / quiet_st.pow(2).mean().sqrt()))
+        assert abs(ratio_db) < 0.01, f"v4 bus glue had non-zero idle gain offset: {ratio_db:+.4f} dB"
+
+        t1 = torch.arange(sr, dtype=torch.float32) / sr
+        sib = (0.12 * torch.sin(2.0 * 3.14159265 * 7000.0 * t1)).unsqueeze(0)
+        vow = (0.12 * torch.sin(2.0 * 3.14159265 * 300.0 * t1)).unsqueeze(0)
+        sib_out = console_v4._apply_deesser(sib)
+        vow_out = console_v4._apply_deesser(vow)
+        sib_att_db = float(20.0 * torch.log10(sib.pow(2).mean().sqrt() / sib_out.pow(2).mean().sqrt()))
+        vow_diff_db = abs(float(20.0 * torch.log10(vow.pow(2).mean().sqrt() / vow_out.pow(2).mean().sqrt())))
+        assert sib_att_db >= 1.5, f"De-esser did not attenuate 7 kHz sibilant: {sib_att_db:.2f} dB"
+        assert vow_diff_db < 0.05, f"De-esser altered 300 Hz vowel: {vow_diff_db:.3f} dB"
+
+        # 75% OLA (hop=512) 0 dB identity reconstruction
+        z_cut = torch.zeros(1, 50, 8)
+        id_out = console_v4._apply_min_phase_band_eq(
+            vow, z_cut, console_v4.bgm_cut_real_basis, console_v4.bgm_cut_imag_basis, hop_length=console_v4.n_fft // 4
+        )
+        assert float((vow - id_out).abs().max()) < 1e-5
+
+    # Issue #7.1 & #7.2: 2-channel aligned Mid/Side 2D frontend + subharmonic F0 beats stronger 2nd harmonic
+    ext_v4 = VoxGlueFeatureExtractor(cfg.audio).eval()
+    # 220 Hz fundamental with 1.4x stronger 440 Hz 2nd harmonic + 660 Hz 3rd harmonic
+    t_f0 = torch.arange(sr, dtype=torch.float32) / sr
+    v_harm = (
+        0.10 * torch.sin(2.0 * 3.14159265 * 220.0 * t_f0)
+        + 0.12 * torch.sin(2.0 * 3.14159265 * 440.0 * t_f0)
+        + 0.08 * torch.sin(2.0 * 3.14159265 * 660.0 * t_f0)
+    ).unsqueeze(0)
+    vp = ext_v4._stft_power(v_harm)
+    f0_norm, v_conf, _ = ext_v4._fast_pitch_voicing_and_sibilance_v4(vp)
+    est_hz = 55.0 * (2.0 ** (float(f0_norm[0, 25, 0] / v_conf[0, 25, 0].clamp_min(1e-4)) * float(torch.log2(torch.tensor(1100.0 / 55.0)))))
+    assert 195.0 <= est_hz <= 250.0, f"Subharmonic F0 misdetected octave: {est_hz:.1f} Hz"
+
+    # Issue #3, #4, #5 & full backward + ONNX opset-17 export + full-track renderer dynamic contrast
+    cfg_small = VoxGlueConfig.from_dict(cfg.to_dict())
+    cfg_small.audio.window_frames = 50
+    cfg_small.audio.overlap_frames = 10
+    cfg_small.audio.vocal_eq_pool_factor = 10
+    cfg_small.model.d_model = 64
+    cfg_small.model.n_heads = 4
+    cfg_small.model.n_blocks = 2
+    cfg_small.model.conv2d_channels = 8
+    m_small = build_voxglue_model(cfg_small).train()
+    assert m_small.b_enc.in_channels == 2
+    c_small = DiffVoxConsole(cfg_small, reverb_ir_sec=0.35)
+    e_small = VoxGlueFeatureExtractor(cfg_small.audio)
+    crit_v4 = VoxGlueLoss(cfg_small.training.loss_weights, sample_rate_hz=sr)
+
+    n_s = cfg_small.audio.window_samples
+    vd = torch.randn(2, n_s) * 0.08
+    bs = torch.randn(2, 2, n_s) * 0.08
+    vs = torch.stack([vd, vd], dim=1)
+    ms = vs + bs
+    bs_aug, cut_tgt = apply_bgm_mid_masking_aug(bs, vd, c_small, max_boost_db=2.6, prob=1.0, return_target=True)
+    assert cut_tgt.shape == (2, 50, 8) and float(cut_tgt.max()) > 0.5
+    feats = e_small.extract(vd, bs_aug)
+    assert feats.shape == (2, 50, 171)
+    pi, r_all, e_all, c_all, g_all = m_small.forward_all_experts(feats)
+    loss_v4, _ = crit_v4.forward_moe(
+        c_small, vd, bs_aug, ms, vs, pi, r_all, e_all, c_all, g_all,
+        is_true_stem=torch.tensor([1.0, 0.0]), bgm_cut_target_db=cut_tgt, tau=0.35, use_checkpoint=False,
+    )
+    assert torch.isfinite(loss_v4)
+    loss_v4.backward()
+
+    # Issue #5: render_full_track preserves >= 8 dB verse (-28 dBFS) vs chorus (-14 dBFS) dynamic contrast
+    m_small.eval()
+    n_song = int(2.6 * sr)  # 2.6s -> 3 overlapping 1.0s windows (0.8s hop)
+    v_song = torch.zeros(n_song)
+    t_seg = torch.arange(int(1.0 * sr), dtype=torch.float32) / sr
+    wave = torch.sin(2.0 * 3.14159265 * 300.0 * t_seg)
+    v_song[: int(1.0 * sr)] = wave * 0.04   # quiet verse (~ -31 dBFS)
+    v_song[int(1.4 * sr) : int(2.4 * sr)] = wave * 0.25  # loud chorus (+15.9 dB hotter)
+    b_song = torch.randn(2, n_song) * 0.05
+    rendered = render_full_track(m_small, e_small, c_small, v_song, b_song, cfg_small, lock_global_params=True)
+    vw_full = rendered["vocal_wet_stereo"]
+    assert vw_full.shape == (2, n_song) and torch.isfinite(vw_full).all()
+    ver_out_db = float(20.0 * torch.log10(vw_full[:, int(0.1 * sr) : int(0.9 * sr)].pow(2).mean().sqrt() + 1e-8))
+    cho_out_db = float(20.0 * torch.log10(vw_full[:, int(1.5 * sr) : int(2.3 * sr)].pow(2).mean().sqrt() + 1e-8))
+    assert (cho_out_db - ver_out_db) >= 8.0, f"Verse/chorus contrast collapsed: {cho_out_db - ver_out_db:.2f} dB"
+
+    # Full 500-frame v4_moe ONNX opset-17 export + smooth infer_moe_tau parity + Singee manifest check
+    model_full = build_voxglue_model(cfg).eval()
+    assert model_full.b_enc.in_channels == 2
+    with tempfile.TemporaryDirectory(prefix="voxglue-v4-onnx-") as tmp:
+        pack_dir = export_pack(model_full, cfg, out_dir=tmp, fmt="onnx")
+        rcfg = json.loads((pack_dir / "voxglue_config.json").read_text(encoding="utf-8"))
+        assert rcfg["arch"] == "v4_moe" and rcfg["featureSet"] == "v4"
+        assert rcfg["consoleVersion"] == 4 and rcfg["inferMoeTau"] == 0.12
+        assert rcfg["inputShape"] == [1, 500, 171]
+        manifest_path = pack_dir / "model-manifest.json"
+        singee_manifest_cli = Path("/Users/zhaoziqian/singee/ops/manifest.py")
+        if singee_manifest_cli.is_file():
+            res = subprocess.run(
+                [sys.executable, str(singee_manifest_cli), "verify-model-manifest", "--manifest", str(manifest_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert res.returncode == 0, f"Singee manifest check failed: {res.stdout}\n{res.stderr}"
+
+
 if __name__ == "__main__":
     test_feature_extractor_shapes_and_ref_mask()
     print("[PASS] test_feature_extractor_shapes_and_ref_mask")
@@ -894,6 +1057,8 @@ if __name__ == "__main__":
     print("[PASS] test_v3_phase2_gpu_varispeed_and_shared_cache")
     test_v3_1_zero_mean_rider_mid_mask_and_spatial_gate()
     print("[PASS] test_v3_1_zero_mean_rider_mid_mask_and_spatial_gate")
+    test_v4_all_seven_issues_closed_loop()
+    print("[PASS] test_v4_all_seven_issues_closed_loop")
     test_onnx_export_and_manifest_schema()
     print("[PASS] test_onnx_export_and_manifest_schema")
     print("ALL VOXGLUE SMOKE TESTS PASSED")
