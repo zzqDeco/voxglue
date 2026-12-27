@@ -7,6 +7,8 @@ import ast
 import concurrent.futures
 import copy
 import csv
+import ctypes
+import gc
 import hashlib
 import io
 import json
@@ -1791,6 +1793,9 @@ class VoxGlueV3ShardDataset(Dataset[dict[str, torch.Tensor]]):
                         if wins_opt is not None and len(self._cache) < self.max_cached_shards:
                             self._cache[si] = wins_opt
                             self._lru.append(si)
+                    if batch_start >= self.max_cached_shards and ((batch_start // 4) % 4 == 0):
+                        gc.collect()
+                        self._trim_host_ram()
         else:
             for si, sp in enumerate(self.shard_paths):
                 payload = torch.load(sp, map_location="cpu", weights_only=False)
@@ -1870,20 +1875,35 @@ class VoxGlueV3ShardDataset(Dataset[dict[str, torch.Tensor]]):
             )
         return WeightedRandomSampler(weights, num_samples=total_draws, replacement=True)
 
+    @staticmethod
+    def _trim_host_ram() -> None:
+        if os.name != "posix":
+            return
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
+
     def _get_shard(self, shard_i: int) -> list[dict[str, Any]]:
         if shard_i in self._cache:
             if shard_i in self._lru:
                 self._lru.remove(shard_i)
             self._lru.append(shard_i)
             return self._cache[shard_i]
-        if len(self._lru) >= self.max_cached_shards:
+        evicted = False
+        while len(self._lru) >= self.max_cached_shards:
             evict = self._lru.pop(0)
             self._cache.pop(evict, None)
+            evicted = True
+        if evicted:
+            gc.collect()
+            self._trim_host_ram()
         payload = torch.load(self.shard_paths[shard_i], map_location="cpu", weights_only=False)
         wins = payload["windows"]
         for w in wins:
             _, tc = self._classify_window(w)
             self._compact_window_inplace(w, self.vocal_profile, tc)
+        del payload
         self._cache[shard_i] = wins
         self._lru.append(shard_i)
         return wins
