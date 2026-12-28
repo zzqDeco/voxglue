@@ -112,8 +112,17 @@ class DiffVoxConsole(nn.Module):
         self.hop_length = self.cfg.audio.hop_length
         self.env_hop = max(1, sr // 100)  # 10 ms RMS envelope frames
         self.console_version = int(self.cfg.model.console_version)
+        self.console_v43 = bool(self.cfg.model.console_v43)
 
         self.register_buffer("window", torch.hann_window(n_fft), persistent=False)
+        # Non-persistent 31-tap Blackman-windowed sinc 5.2 kHz low-pass FIR for v4.3 De-Esser
+        t_lp = torch.arange(-15, 16, dtype=torch.float32)
+        fc_lp = 5200.0 / float(sr)
+        lp31 = 2.0 * fc_lp * torch.sinc(2.0 * fc_lp * t_lp) * torch.blackman_window(
+            31, periodic=False, dtype=torch.float32
+        )
+        lp31 = lp31 / lp31.sum().clamp_min(EPS)
+        self.register_buffer("deess_lp31", lp31.view(1, 1, 31), persistent=False)
         v_real, v_imag = build_min_phase_bases(sr, n_fft, self.cfg.bands.vocal_eq_centers_hz)
         b_real, b_imag = build_min_phase_bases(sr, n_fft, self.cfg.bands.bgm_mid_cut_centers_hz)
         self.register_buffer("vocal_eq_real_basis", v_real, persistent=False)
@@ -224,15 +233,22 @@ class DiffVoxConsole(nn.Module):
         )
 
     def _apply_deesser(self, mono: torch.Tensor) -> torch.Tensor:
-        """Relative-threshold split-band differentiable De-Esser (Issue #6.2).
+        """Relative-threshold split-band differentiable De-Esser (Issue #6.2 / v4.3 Blackman-sinc).
 
-        Transparently bypasses vowels (`hi_db <= body_db + 1.5 dB`) while tucking harsh
-        `> 4.8 kHz` sibilant bursts after bright DFNet3 compensation EQ.
+        In v4.3 (`console_v43=True`), uses a 31-tap Blackman-windowed sinc 5.2 kHz crossover
+        plus scale-invariant relative gate (`bd_p90 - 26 dB`) for clean vowel bypass and exact
+        `±30 dB` level invariance.
         """
         bsz, n_samples = mono.shape
-        x_body = F.avg_pool1d(
-            F.pad(mono.unsqueeze(1), (4, 4), mode="reflect"), kernel_size=9, stride=1
-        ).squeeze(1)
+        if self.console_v43:
+            k_lp = self.deess_lp31.to(device=mono.device, dtype=mono.dtype)
+            x_body = F.conv1d(
+                F.pad(mono.unsqueeze(1), (15, 15), mode="reflect"), k_lp
+            ).squeeze(1)
+        else:
+            x_body = F.avg_pool1d(
+                F.pad(mono.unsqueeze(1), (4, 4), mode="reflect"), kernel_size=9, stride=1
+            ).squeeze(1)
         x_hi = mono - x_body
 
         hop = self.env_hop
@@ -249,7 +265,11 @@ class DiffVoxConsole(nn.Module):
 
         hi_db = 20.0 * torch.log10(env_hi)
         bd_db = 20.0 * torch.log10(env_bd)
-        gate = torch.sigmoid((hi_db - (-38.0)) / 2.5)
+        if self.console_v43:
+            bd_p90 = torch.quantile(bd_db.float(), 0.90, dim=-1, keepdim=True).to(dtype=bd_db.dtype)
+            gate = torch.sigmoid((hi_db - (bd_p90 - 26.0)) / 2.5)
+        else:
+            gate = torch.sigmoid((hi_db - (-38.0)) / 2.5)
         excess = F.relu((hi_db - bd_db) - 1.5)
         gr_deess_db = (0.65 * excess * gate).clamp(0.0, 6.5)
         g_hi = F.interpolate(
@@ -307,7 +327,17 @@ class DiffVoxConsole(nn.Module):
         ).clamp(0.0, 18.0)
 
         # Gentle automatic makeup keeping average loudness anchored around target
-        makeup_db = (0.35 * gr_db.mean(dim=-1, keepdim=True)).clamp(0.0, 5.0)
+        if self.console_v43:
+            act_mask = (gr_db > 0.25).to(dtype=gr_db.dtype)
+            act_den = act_mask.sum(dim=-1, keepdim=True)
+            gr_act_mean = (gr_db * act_mask).sum(dim=-1, keepdim=True) / act_den.clamp_min(1.0)
+            makeup_db = torch.where(
+                act_den >= 1.0,
+                (0.24 * gr_act_mean).clamp(0.0, 5.0),
+                torch.zeros_like(gr_act_mean),
+            )
+        else:
+            makeup_db = (0.35 * gr_db.mean(dim=-1, keepdim=True)).clamp(0.0, 5.0)
         gain_env = torch.pow(10.0, (makeup_db - gr_db) / 20.0)
         gain_audio = F.interpolate(
             gain_env.unsqueeze(1), size=n_samples, mode="linear", align_corners=True

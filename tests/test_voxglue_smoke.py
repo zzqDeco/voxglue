@@ -1862,6 +1862,265 @@ def test_v4_2_masking_skip_voiced_rider_softplus_cut_and_stage2() -> None:
         m_v41.load_state_dict(ck["model_state_dict"], strict=True)
 
 
+def test_v4_3_invariance_lpf_blackman_deesser_masked_cut_and_export() -> None:
+    import math
+    from voxglue.degradation import apply_bgm_mid_masking_aug
+
+    root = Path(__file__).resolve().parents[1]
+    cfg_42g = VoxGlueConfig.from_yaml(root / "configs" / "voxglue_v4_2_general.yaml")
+    cfg_42d = VoxGlueConfig.from_yaml(root / "configs" / "voxglue_v4_2_dfnet3.yaml")
+    cfg_43g = VoxGlueConfig.from_yaml(root / "configs" / "voxglue_v4_3_general.yaml")
+    cfg_43d = VoxGlueConfig.from_yaml(root / "configs" / "voxglue_v4_3_dfnet3.yaml")
+
+    # 1. Exact canonical Issue #8 evaluation ruler preserved verbatim
+    for c42, c43 in ((cfg_42g, cfg_43g), (cfg_42d, cfg_43d)):
+        assert c43.version == "0.4.3"
+        assert c43.audio.active_v_p90 is True
+        assert c43.model.voiced_masking_ctx is True
+        assert c43.model.smooth_output_lpf is True
+        assert c43.model.console_v43 is True
+        assert c43.model.bgm_cut_init_bias == -0.15
+        assert c43.training.bgm_mask_linear_only is True
+        assert c43.training.lr == 6.0e-5
+        assert c43.training.epochs == 12
+        assert c43.training.stage2_true_stem_epochs == 10
+        assert c43.training.stage2_repeats_per_epoch == 4
+        assert c43.training.stage2_replay_ratio == 0.25
+        assert c43.training.stage2_lr_scale == 0.22
+        assert c43.training.ema_decay == 0.995
+        for k in (
+            "mix_stft",
+            "mid_side_stft",
+            "vocal_stft",
+            "vocal_loudness",
+            "stereo_space_env",
+            "loudness",
+            "smoothness",
+            "perceptual_floor_db",
+            "curvature_smoothness",
+        ):
+            assert getattr(c43.training.loss_weights, k) == getattr(c42.training.loss_weights, k), (
+                f"Canonical eval weight drifted for {k}: {getattr(c43.training.loss_weights, k)} vs {getattr(c42.training.loss_weights, k)}"
+            )
+
+    # 2. strict=True warm-init compatibility with v4.2_full checkpoints (0 new state_dict keys)
+    m_42 = build_voxglue_model(cfg_42g)
+    m_43 = build_voxglue_model(cfg_43g)
+    assert set(m_42.state_dict().keys()) == set(m_43.state_dict().keys())
+    m_43.load_state_dict(m_42.state_dict(), strict=True)
+    for cname, cyaml in (
+        ("general_best.pt", cfg_43g),
+        ("dfnet3_best.pt", cfg_43d),
+    ):
+        ck_path = root / ".runtime" / "v4_2_full" / cname
+        if ck_path.is_file():
+            m_ck = build_voxglue_model(cyaml)
+            ck = torch.load(ck_path, map_location="cpu", weights_only=False)
+            m_ck.load_state_dict(ck["model_state_dict"], strict=True)
+
+    # 3. active_v_p90 immunity to silent padding and scale invariance across ±20 dB
+    cfg_a = VoxGlueConfig.from_dict(cfg_43g.to_dict())
+    cfg_a.audio.window_frames = 100
+    ext_43 = VoxGlueFeatureExtractor(cfg_a.audio)
+    sr = cfg_a.audio.sample_rate_hz
+    n_s = cfg_a.audio.window_samples
+    t = torch.arange(n_s, dtype=torch.float32) / float(sr)
+    v_act = (0.12 * torch.sin(2.0 * math.pi * 240.0 * t)).unsqueeze(0)
+    v_half_sil = v_act.clone()
+    v_half_sil[:, n_s // 2 :] = 0.0
+    b_st = torch.randn(1, 2, n_s) * 0.04
+    f_ref = ext_43.extract(v_half_sil, b_st)
+    f_lo = ext_43.extract(v_half_sil * (10.0 ** (-20.0 / 20.0)), b_st)
+    f_hi = ext_43.extract(v_half_sil * (10.0 ** (12.0 / 20.0)), b_st)
+    # v_p90 (idx 69) stays near active level despite 50% silence; v_rel (idx 70) is scale invariant on active frames
+    vp90_diff = float((f_ref[0, :40, 69] - f_hi[0, :40, 69]).abs().max().item())
+    assert abs(vp90_diff - (12.0 / 25.0)) < 0.02, f"active_v_p90 did not track +12 dB shift: {vp90_diff}"
+    vrel_err_lo = float((f_ref[0, :40, 70] - f_lo[0, :40, 70]).abs().max().item())
+    vrel_err_hi = float((f_ref[0, :40, 70] - f_hi[0, :40, 70]).abs().max().item())
+    assert vrel_err_lo < 0.02 and vrel_err_hi < 0.02, f"v_rel not scale invariant: {vrel_err_lo}, {vrel_err_hi}"
+
+    # 4. console_v43 Blackman-sinc De-Esser: vowel bypass + sibilant tuck + ±30 dB scale invariance
+    console_43 = DiffVoxConsole(cfg_a, reverb_ir_sec=0.25)
+    t_d = torch.arange(sr // 2, dtype=torch.float32) / float(sr)
+    vowel = (0.10 * torch.sin(2.0 * math.pi * 1000.0 * t_d)).unsqueeze(0)
+    vowel_out = console_43._apply_deesser(vowel)
+    vowel_diff_db = abs(
+        20.0 * math.log10(float(vowel_out.square().mean().sqrt()) / float(vowel.square().mean().sqrt()))
+    )
+    assert vowel_diff_db < 0.1, f"1 kHz vowel perturbed by v4.3 de-esser: {vowel_diff_db:.4f} dB"
+
+    sib = (0.10 * torch.sin(2.0 * math.pi * 7500.0 * t_d)).unsqueeze(0)
+    sib_out = console_43._apply_deesser(sib)
+    sib_att_db = 20.0 * math.log10(float(sib.square().mean().sqrt()) / float(sib_out.square().mean().sqrt()))
+    assert sib_att_db > 1.5, f"7.5 kHz sibilant not attenuated enough: {sib_att_db:.2f} dB"
+
+    # Scale invariance across -24 dB .. +6 dB (30 dB span)
+    g_lo = 10.0 ** (-24.0 / 20.0)
+    g_hi = 10.0 ** (6.0 / 20.0)
+    out_lo = console_43._apply_deesser(sib * g_lo) / g_lo
+    out_hi = console_43._apply_deesser(sib * g_hi) / g_hi
+    assert torch.allclose(out_lo, out_hi, atol=2e-3), (
+        f"v4.3 de-esser not scale invariant: max diff={(out_lo - out_hi).abs().max().item():.5f}"
+    )
+
+    # 5. Activity-gated compressor makeup: padding with silence keeps active gain unchanged
+    burst = (0.35 * torch.sin(2.0 * math.pi * 300.0 * t_d)).unsqueeze(0)
+    burst_padded = torch.cat([burst, torch.zeros_like(burst)], dim=-1)
+    th = torch.tensor([-24.0])
+    ra = torch.tensor([4.0])
+    at = torch.tensor([5.0])
+    re = torch.tensor([80.0])
+    c_short, _ = console_43._apply_compressor(burst, th, ra, at, re)
+    c_long, _ = console_43._apply_compressor(burst_padded, th, ra, at, re)
+    rms_short = float(c_short[:, sr // 8 :].square().mean().sqrt())
+    rms_long = float(c_long[:, sr // 8 : sr // 2].square().mean().sqrt())
+    makeup_drift_db = abs(20.0 * math.log10(max(rms_short, 1e-6) / max(rms_long, 1e-6)))
+    cfg_leg = VoxGlueConfig.from_dict(cfg_a.to_dict())
+    cfg_leg.model.console_v43 = False
+    console_leg = DiffVoxConsole(cfg_leg, reverb_ir_sec=0.25)
+    ls_short, _ = console_leg._apply_compressor(burst, th, ra, at, re)
+    ls_long, _ = console_leg._apply_compressor(burst_padded, th, ra, at, re)
+    leg_drift_db = abs(
+        20.0
+        * math.log10(
+            max(float(ls_short[:, sr // 8 :].square().mean().sqrt()), 1e-6)
+            / max(float(ls_long[:, sr // 8 : sr // 2].square().mean().sqrt()), 1e-6)
+        )
+    )
+    assert makeup_drift_db < 0.6 and makeup_drift_db < leg_drift_db * 0.4, (
+        f"Activity-gated makeup drifted too much: v4.3={makeup_drift_db:.3f} dB vs legacy={leg_drift_db:.3f} dB"
+    )
+
+    # 6. smooth_output_lpf: silent tail == 0, weighted zero mean, reduced curvature
+    cfg_nolpf = VoxGlueConfig.from_dict(cfg_43g.to_dict())
+    cfg_nolpf.audio.window_frames = 50
+    cfg_nolpf.audio.vocal_eq_pool_factor = 10
+    cfg_nolpf.model.dropout = 0.0
+    cfg_nolpf.model.smooth_output_lpf = False
+    cfg_lpf = VoxGlueConfig.from_dict(cfg_nolpf.to_dict())
+    cfg_lpf.model.smooth_output_lpf = True
+
+    m_nolpf = build_voxglue_model(cfg_nolpf).eval()
+    m_lpf = build_voxglue_model(cfg_lpf).eval()
+    m_lpf.load_state_dict(m_nolpf.state_dict(), strict=True)
+    ext_s = VoxGlueFeatureExtractor(cfg_lpf.audio)
+    n_sm = cfg_lpf.audio.window_samples
+    ts = torch.arange(n_sm, dtype=torch.float32) / float(sr)
+    vs = (0.12 * torch.sin(2.0 * math.pi * 220.0 * ts)).unsqueeze(0).expand(2, -1).clone()
+    vs[:, n_sm // 2 :] = 0.0
+    bs = torch.randn(2, 2, n_sm) * 0.05
+    fs = ext_s.extract(vs, bs)
+    r_no, _, c_no, _ = m_nolpf(fs)
+    r_lp, _, c_lp, _ = m_lpf(fs)
+    assert float(r_lp[:, 30:, :].abs().max().item()) < 1e-6
+    curv_no = float(torch.diff(r_no, n=2, dim=1).abs().mean().item())
+    curv_lp = float(torch.diff(r_lp, n=2, dim=1).abs().mean().item())
+    assert curv_lp <= curv_no + 1e-6, f"LPF increased rider curvature: {curv_lp} vs {curv_no}"
+    assert float(c_lp.min().item()) >= -1e-6
+
+    # 7. linear_eq_only masking aug + masked bgm_cut_aux + ERB/modulation aux gradients
+    bgm_aug, syn_tgt = apply_bgm_mid_masking_aug(
+        bs, vs, console_43, max_boost_db=2.5, prob=1.0, return_target=True, linear_eq_only=True
+    )
+    assert float(syn_tgt.max().item()) > 0.5
+    m_lpf.train()
+    crit_43 = VoxGlueLoss(cfg_lpf.training.loss_weights, sample_rate_hz=sr)
+    pi, r_all, e_all, c_all, g_all = m_lpf.forward_all_experts(fs)
+    # Item 0 has zero syn_tgt (real un-augmented mix); item 1 has positive syn_tgt
+    cut_tgt_mix = syn_tgt.clone()
+    cut_tgt_mix[0].zero_()
+    loss_43, _ = crit_43.forward_moe(
+        console_43,
+        vs,
+        bgm_aug,
+        bs + vs.unsqueeze(1),
+        vs.unsqueeze(1).expand(-1, 2, -1),
+        pi,
+        r_all,
+        e_all,
+        c_all,
+        g_all,
+        is_true_stem=torch.tensor([1.0, 1.0]),
+        bgm_cut_target_db=cut_tgt_mix,
+        tau=0.25,
+        use_checkpoint=False,
+    )
+    assert torch.isfinite(loss_43)
+    m_lpf.zero_grad(set_to_none=True)
+    loss_43.backward()
+    assert m_lpf.experts[0].bgm_cut_head[-1].bias.grad is not None
+    assert float(m_lpf.experts[0].bgm_cut_head[-1].bias.grad.abs().sum().item()) > 1e-6
+
+    # 8. Full 500-frame ONNX opset-17 export + v4.3 runtime JSON flags + Singee manifest check
+    m_43.eval()
+    with tempfile.TemporaryDirectory(prefix="voxglue-v43-onnx-") as tmp:
+        pack_dir = export_pack(m_43, cfg_43g, out_dir=tmp, fmt="onnx")
+        rcfg = json.loads((pack_dir / "voxglue_config.json").read_text(encoding="utf-8"))
+        assert rcfg["version"] == "0.4.3"
+        assert rcfg["inputShape"] == [1, 500, 171]
+        assert rcfg["activeVP90"] is True
+        assert rcfg["voicedMaskingCtx"] is True
+        assert rcfg["smoothOutputLpf"] is True
+        assert rcfg["consoleV43"] is True
+        manifest_path = pack_dir / "model-manifest.json"
+        singee_manifest_cli = Path("/Users/zhaoziqian/singee/ops/manifest.py")
+        if singee_manifest_cli.is_file():
+            res = subprocess.run(
+                [sys.executable, str(singee_manifest_cli), "verify-model-manifest", "--manifest", str(manifest_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert res.returncode == 0, f"Singee manifest check failed: {res.stdout}\n{res.stderr}"
+
+    # 9. Stage-2 build_stage2_indices zero-thrashing guarantee (max_cached_shards=5 < 10 shards)
+    from voxglue.corpus_v3 import VoxGlueV3ShardDataset, _float_to_i16
+
+    with tempfile.TemporaryDirectory(prefix="voxglue-s2-block-") as tmp_s2:
+        paths_s2: list[Path] = []
+        for si in range(10):
+            is_t = 1 if si < 4 else 0
+            tier = "true_stem" if is_t == 1 else "pseudo_stereo"
+            wins = []
+            for wi in range(4):
+                v = torch.randn(2, 1024) * 0.1
+                b = torch.randn(2, 1024) * 0.1
+                wins.append({
+                    "track_uid": f"{tier}/s{si}_w{wi}",
+                    "is_true_stem": is_t,
+                    "source_tier": tier,
+                    "mix_i16": _float_to_i16(v + b),
+                    "bgm_i16": _float_to_i16(b),
+                    "voc_clean_i16": _float_to_i16(v),
+                    "voc_df3_i16": _float_to_i16(v.mean(dim=0)),
+                })
+            sp = Path(tmp_s2) / f"shard_{si:04d}.pt"
+            torch.save({"windows": wins, "shard_idx": si}, sp)
+            paths_s2.append(sp)
+        ds_s2 = VoxGlueV3ShardDataset(
+            paths_s2,
+            vocal_profile="general",
+            target_samples=512,
+            max_cached_shards=5,
+            defer_varispeed_to_device=True,
+        )
+        s2_idxs = ds_s2.build_stage2_indices(repeats=2, replay_ratio=0.25, true_stem_ratio=0.50, studio_fx_ratio=0.20)
+        assert len(s2_idxs) > 32
+        misses = 0
+        orig_get = ds_s2._get_shard
+
+        def _count_get(shard_i: int):
+            nonlocal misses
+            if shard_i not in ds_s2._cache:
+                misses += 1
+            return orig_get(shard_i)
+
+        ds_s2._get_shard = _count_get  # type: ignore[method-assign]
+        for idx in s2_idxs:
+            _ = ds_s2[idx]
+        assert misses <= 10, f"Stage-2 build_stage2_indices thrashed LRU cache: misses={misses} (expected <= 10)"
+
+
 if __name__ == "__main__":
     test_feature_extractor_shapes_and_ref_mask()
     print("[PASS] test_feature_extractor_shapes_and_ref_mask")

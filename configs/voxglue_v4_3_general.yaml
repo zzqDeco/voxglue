@@ -1,0 +1,123 @@
+# SPDX-License-Identifier: Apache-2.0
+# VoxGlue-Base v4.3 (~9.22M, zero ABI/contract change, 100% strict=True warm-init from v4.2_full):
+# - Scale-invariant active_v_p90 & voiced_masking_ctx
+# - Non-persistent 5-tap LPF on rider_db & bgm_mid_cut_db
+# - console_v43: 31-tap Blackman-sinc 5.2 kHz relative-gate De-Esser + active comp makeup
+# - Masked bgm_cut_aux (zero penalty on active real mixes) + linear_eq_only masking aug + bias -0.15
+# - 64-ERB perceptual + syllable-rate modulation aux + boosted active vocal/mix dB balance aux
+# - Stage-2 replay (0.35) + FP32 EMA (0.995)
+# Profile: General consumer-mic dry vocals (`general`)
+
+pack_id: mix-voxglue-v4
+version: 0.4.3
+
+audio:
+  sample_rate_hz: 48000
+  n_fft: 2048
+  hop_length: 960
+  window_frames: 500
+  overlap_frames: 100
+  num_erb_bands: 64
+  bgm_mid_erb_bands: 48
+  bgm_side_erb_bands: 48
+  vocal_eq_pool_factor: 20
+  use_ref_stream: false
+  feature_set: v4
+  pre_anchor_vocal_lufs: true
+  pre_anchor_target_db: -1.5
+  active_v_p90: true
+
+bands:
+  vocal_eq_centers_hz:
+    - 80.0
+    - 140.0
+    - 250.0
+    - 420.0
+    - 700.0
+    - 1150.0
+    - 1850.0
+    - 2900.0
+    - 4500.0
+    - 7000.0
+    - 10500.0
+    - 14000.0
+  bgm_mid_cut_centers_hz:
+    - 280.0
+    - 460.0
+    - 750.0
+    - 1200.0
+    - 1950.0
+    - 3000.0
+    - 4400.0
+    - 6000.0
+
+model:
+  arch: v4_moe
+  d_model: 256
+  n_heads: 8
+  n_blocks: 5
+  ffn_mult: 4
+  num_experts: 4
+  conv2d_channels: 32
+  dropout: 0.12
+  rider_max_db: 6.0
+  vocal_eq_max_db: 8.0
+  bgm_mid_cut_max_db: 4.5
+  vocal_gain_max_db: 6.5
+  infer_moe_tau: 0.12
+  console_version: 4
+  expert_dynamics_skip: true
+  global_masking_skip: true
+  voiced_gated_rider: true
+  softplus_bgm_carver: true
+  voiced_masking_ctx: true
+  smooth_output_lpf: true
+  bgm_cut_init_bias: -0.15
+  console_v43: true
+
+training:
+  vocal_profile: general
+  bgm_gain_aug_db: 1.5
+  covariant_headroom_min_db: -4.5
+  vocal_offset_span_db: 9.5
+  phrase_step_aug_db: 4.0
+  bgm_mid_mask_aug_db: 2.6
+  bgm_mid_mask_prob: 0.60
+  bgm_mask_linear_only: true
+  varispeed_semitones: 1.5
+  batch_size: 8
+  lr: 6.0e-5
+  weight_decay: 2.0e-4
+  epochs: 12
+  stage2_true_stem_epochs: 10
+  stage2_repeats_per_epoch: 4
+  stage2_replay_ratio: 0.25
+  stage2_lr_scale: 0.22
+  ema_decay: 0.995
+  true_stem_ratio: 0.50
+  studio_fx_ratio: 0.20
+  moe_tau_start: 0.15
+  moe_tau_end: 0.10
+  moe_balance_weight: 0.03
+  moe_min_resp: 0.0
+  grad_clip_norm: 2.0
+  loss_weights:
+    mix_stft: 1.0
+    mid_side_stft: 0.6
+    vocal_stft: 0.35
+    vocal_loudness: 0.30
+    vocal_contour_aux: 0.38
+    vocal_lufs_balance_aux: 0.36
+    mix_lufs_balance_aux: 0.12
+    erb_stft_aux: 0.10
+    modulation_env_aux: 0.05
+    comp_squash_reg: 0.015
+    stereo_space_env: 0.22
+    bgm_cut_aux: 0.22
+    bgm_cut_huber: true
+    bgm_cut_pos_weight: 3.2
+    reverb_tail_reg: 0.02
+    loudness: 0.50
+    smoothness: 0.08
+    perceptual_floor_db: -68.0
+    curvature_smoothness: true

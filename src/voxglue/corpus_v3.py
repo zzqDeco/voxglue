@@ -1875,6 +1875,70 @@ class VoxGlueV3ShardDataset(Dataset[dict[str, torch.Tensor]]):
             )
         return WeightedRandomSampler(weights, num_samples=total_draws, replacement=True)
 
+    def build_stage2_indices(
+        self,
+        repeats: int = 2,
+        replay_ratio: float = 0.0,
+        true_stem_ratio: float = 0.30,
+        studio_fx_ratio: float = 0.20,
+    ) -> list[int]:
+        """Builds shard-cache-friendly Stage-2 indices combining repeated true stems + optional replay.
+
+        When `max_cached_shards < len(shard_paths)`, groups indices into working-set blocks sized
+        to fit inside the LRU cache (starting with currently cached shards), guaranteeing `<= 1`
+        disk load per shard per epoch instead of `shuffle=True` thrashing.
+        """
+        eff_repeats = max(1, int(repeats))
+        true_base = [i for i, (_, _, is_t, _) in enumerate(self.index) if is_t == 1]
+        true_indices = true_base * eff_repeats
+
+        replay_indices: list[int] = []
+        r_rep = float(replay_ratio)
+        if r_rep > 0.0 and len(self.index) > 0 and len(true_indices) > 0:
+            n_replay = max(8, int(round(len(true_indices) * r_rep / max(0.05, 1.0 - r_rep))))
+            n_replay = min(n_replay, len(self.index))
+            sampler = self.build_weighted_sampler(
+                true_stem_ratio=true_stem_ratio,
+                studio_fx_ratio=studio_fx_ratio,
+                num_samples=n_replay,
+            )
+            replay_indices = list(sampler)
+
+        pool = true_indices + replay_indices
+        if not pool:
+            return []
+
+        if self.max_cached_shards >= len(self.shard_paths):
+            perm = torch.randperm(len(pool)).tolist()
+            return [pool[i] for i in perm]
+
+        by_shard: dict[int, list[int]] = {}
+        for idx in pool:
+            si = self.index[idx][0]
+            by_shard.setdefault(si, []).append(idx)
+
+        needed_shards = list(by_shard.keys())
+        cached_order = [si for si in self._lru if si in by_shard]
+        cached_set = set(cached_order)
+        rest_shards = [si for si in needed_shards if si not in cached_set]
+        if rest_shards:
+            r_perm = torch.randperm(len(rest_shards)).tolist()
+            rest_shards = [rest_shards[i] for i in r_perm]
+        ordered_shards = cached_order + rest_shards
+
+        block_cap = max(4, self.max_cached_shards - 2)
+        out: list[int] = []
+        for b0 in range(0, len(ordered_shards), block_cap):
+            block_shards = ordered_shards[b0 : b0 + block_cap]
+            block_indices: list[int] = []
+            for si in block_shards:
+                block_indices.extend(by_shard[si])
+            if len(block_indices) > 1:
+                b_perm = torch.randperm(len(block_indices)).tolist()
+                block_indices = [block_indices[i] for i in b_perm]
+            out.extend(block_indices)
+        return out
+
     @staticmethod
     def _trim_host_ram() -> None:
         if os.name != "posix":

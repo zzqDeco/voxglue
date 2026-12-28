@@ -14,7 +14,7 @@ from typing import Any
 
 import soundfile as sf
 import torch
-from torch.utils.data import ConcatDataset, DataLoader
+from torch.utils.data import ConcatDataset, DataLoader, Subset
 from tqdm import tqdm
 
 from voxglue.benchmark import apply_vocal_pre_anchor, evaluate_validation_anchors, save_preview_wav_bundle
@@ -130,6 +130,10 @@ def run_v3_training(args: argparse.Namespace) -> None:
         cfg.training.moe_tau_end = float(args.moe_tau_end)
     if args.stage2_repeats is not None:
         cfg.training.stage2_repeats_per_epoch = int(args.stage2_repeats)
+    if args.stage2_replay_ratio is not None:
+        cfg.training.stage2_replay_ratio = float(args.stage2_replay_ratio)
+    if args.ema_decay is not None:
+        cfg.training.ema_decay = float(args.ema_decay)
 
     if args.device == "cuda" and not torch.cuda.is_available():
         if args.allow_cpu:
@@ -139,6 +143,7 @@ def run_v3_training(args: argparse.Namespace) -> None:
     else:
         device = torch.device(args.device)
 
+    val_batch_size = int(cfg.training.batch_size)
     use_moe_checkpoint = True
     if device.type == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = True
@@ -279,6 +284,15 @@ def run_v3_training(args: argparse.Namespace) -> None:
     best_val_loss = math.inf
     history: list[dict[str, Any]] = []
     val_anchors: dict[str, dict[str, float]] | None = None
+    ema_decay = float(cfg.training.ema_decay)
+    ema_state: dict[str, torch.Tensor] | None = None
+
+    def _init_ema_from_model() -> dict[str, torch.Tensor]:
+        raw_m = getattr(model, "_orig_mod", model)
+        return {
+            k: v.detach().float().clone() if v.is_floating_point() else v.detach().clone()
+            for k, v in raw_m.state_dict().items()
+        }
 
     local_latest = work_dir / "latest.pt"
     local_best = work_dir / "best.pt"
@@ -294,6 +308,11 @@ def run_v3_training(args: argparse.Namespace) -> None:
                 history = list(ckpt.get("history", []))
                 if isinstance(ckpt.get("val_anchors"), dict):
                     val_anchors = ckpt["val_anchors"]
+                if ema_decay > 0.0 and isinstance(ckpt.get("ema_state_dict"), dict):
+                    ema_state = {
+                        k: v.to(device=device, dtype=torch.float32 if v.is_floating_point() else v.dtype).clone()
+                        for k, v in ckpt["ema_state_dict"].items()
+                    }
                 for _ in range(min(total_stage1, max(0, start_epoch - 1))):
                     scheduler.step()
                 print(f"[voxglue.train_v3] resumed from {cand} at epoch {start_epoch - 1}", flush=True)
@@ -314,7 +333,11 @@ def run_v3_training(args: argparse.Namespace) -> None:
             flush=True,
         )
 
-    val_loader = DataLoader(val_ds, batch_size=cfg.training.batch_size, shuffle=False, num_workers=0, pin_memory=device.type == "cuda")
+    if ema_decay > 0.0 and ema_state is None:
+        ema_state = _init_ema_from_model()
+        print(f"[voxglue.train_v3] FP32 EMA enabled (decay={ema_decay:.4f})", flush=True)
+
+    val_loader = DataLoader(val_ds, batch_size=val_batch_size, shuffle=False, num_workers=0, pin_memory=device.type == "cuda")
     if val_anchors is None:
         t_anc0 = time.perf_counter()
         val_anchors = evaluate_validation_anchors(
@@ -331,10 +354,123 @@ def run_v3_training(args: argparse.Namespace) -> None:
         bl_a = val_anchors["blind_lufs_sum"]
         or_a = val_anchors["oracle_gain_sum"]
         print(
-            f"[voxglue.train_v3] val_anchors computed in {time.perf_counter() - t_anc0:.2f}s (seed=20261224):\n"
+            f"[voxglue.train_v3] val_anchors computed in {time.perf_counter() - t_anc0:.2f}s (seed=20261224, val_bs={val_batch_size}):\n"
             f"  Anchor-Raw        (raw_dry_sum)    : loss={raw_a['loss']:.4f} (mix={raw_a['mix_stft']:.4f}, loud={raw_a['loudness']:.4f})\n"
             f"  Anchor-Blind-LUFS (blind_lufs_sum) : loss={bl_a['loss']:.4f} (mix={bl_a['mix_stft']:.4f}, loud={bl_a['loudness']:.4f})\n"
             f"  Anchor-Oracle-Gain(oracle_gain_sum): loss={or_a['loss']:.4f} (mix={or_a['mix_stft']:.4f}, loud={or_a['loudness']:.4f})",
+            flush=True,
+        )
+
+    raw_m = getattr(model, "_orig_mod", model)
+    rng_devices = [device] if device.type == "cuda" else []
+
+    def _run_val_pass(
+        tag_epoch: int,
+    ) -> tuple[dict[str, Any], tuple[str, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None]:
+        model.eval()
+        val_totals: dict[str, float] = {}
+        val_pi_acc = [0.0] * cfg.model.num_experts
+        val_items = 0
+        prev_pay: tuple[str, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        with torch.random.fork_rng(devices=rng_devices), torch.no_grad():
+            torch.manual_seed(20261224)
+            if device.type == "cuda":
+                torch.cuda.manual_seed_all(20261224)
+            for batch in val_loader:
+                v_mono = batch["vocal_mono"].to(device, non_blocking=True)
+                v_tgt = batch["vocal_stereo"].to(device, non_blocking=True)
+                bgm_st = batch["bgm_stereo"].to(device, non_blocking=True)
+                mix_tgt = batch["mix_stereo"].to(device, non_blocking=True)
+
+                if gpu_varispeed:
+                    v_mono, v_tgt, bgm_st, mix_tgt = apply_covariant_varispeed_batch(
+                        v_mono,
+                        v_tgt,
+                        bgm_st,
+                        mix_tgt,
+                        max_semitones=0.0,
+                        target_samples=cfg.audio.window_samples,
+                        deterministic=True,
+                    )
+
+                vocal_dry = val_degrader(v_mono)
+                if cfg.audio.pre_anchor_vocal_lufs:
+                    vocal_in, _ = apply_vocal_pre_anchor(
+                        vocal_dry,
+                        bgm_st,
+                        sample_rate_hz=cfg.audio.sample_rate_hz,
+                        target_db=cfg.audio.pre_anchor_target_db,
+                    )
+                else:
+                    vocal_in = vocal_dry
+                features = extractor.extract(vocal_in, bgm_st)
+                router_logits, pi, r_all, e_all, c_all, g_all = raw_m._forward_core(features)
+                if cfg.model.infer_moe_tau > 0.0:
+                    w_inf = torch.softmax(
+                        router_logits / float(cfg.model.infer_moe_tau), dim=-1
+                    ).to(dtype=r_all.dtype)
+                    r_db = (r_all * w_inf.unsqueeze(-1).unsqueeze(-1)).sum(dim=1)
+                    e_db = (e_all * w_inf.unsqueeze(-1).unsqueeze(-1)).sum(dim=1)
+                    c_db = (c_all * w_inf.unsqueeze(-1).unsqueeze(-1)).sum(dim=1)
+                    g_p = (g_all * w_inf.unsqueeze(-1)).sum(dim=1)
+                else:
+                    top1 = torch.argmax(pi, dim=-1)
+                    b_idx = torch.arange(pi.shape[0], device=pi.device)
+                    r_db = r_all[b_idx, top1]
+                    e_db = e_all[b_idx, top1]
+                    c_db = c_all[b_idx, top1]
+                    g_p = g_all[b_idx, top1]
+                mix_pred, voc_wet, _ = console(
+                    vocal_in.float(), bgm_st.float(), r_db.float(), e_db.float(), c_db.float(), g_p.float()
+                )
+                _, v_metrics = criterion(
+                    mix_pred, mix_tgt.float(), voc_wet, v_tgt.float(), r_db.float(), c_db.float(), e_db.float()
+                )
+                bsz = int(vocal_dry.shape[0])
+                val_items += bsz
+                for k, v in v_metrics.items():
+                    val_totals[k] = val_totals.get(k, 0.0) + float(v) * bsz
+                mean_pi = pi.mean(dim=0)
+                for mi in range(cfg.model.num_experts):
+                    val_pi_acc[mi] += float(mean_pi[mi].item()) * bsz
+
+                if prev_pay is None and (tag_epoch in (0, 1, total_epochs) or (tag_epoch > 0 and tag_epoch % 5 == 0)):
+                    prev_pay = (
+                        f"epoch_{tag_epoch:03d}",
+                        vocal_dry[:1].detach().cpu(),
+                        bgm_st[:1].detach().cpu(),
+                        mix_pred[:1].detach().cpu(),
+                        mix_tgt[:1].detach().cpu(),
+                    )
+        out_avg: dict[str, Any] = {k: v / max(1, val_items) for k, v in val_totals.items()}
+        out_avg["expert_pi"] = [round(x / max(1, val_items), 3) for x in val_pi_acc]
+        return out_avg, prev_pay
+
+    if warm_initialized and start_epoch == 1:
+        ep0_avg, _ = _run_val_pass(0)
+        ep0_loss = float(ep0_avg.get("loss", math.inf))
+        best_val_loss = ep0_loss
+        oracle_loss0 = float(val_anchors["oracle_gain_sum"]["loss"])
+        ep0_cpu = {k: v.detach().cpu() for k, v in raw_m.state_dict().items()}
+        ep0_payload: dict[str, Any] = {
+            "epoch": 0,
+            "best_val_loss": best_val_loss,
+            "model_state_dict": ep0_cpu,
+            "optimizer_state_dict": optimizer.state_dict(),
+            "config": cfg.to_dict(),
+            "val_anchors": val_anchors,
+            "history": [],
+            "used_ema": False,
+        }
+        if ema_state is not None:
+            ep0_payload["ema_state_dict"] = {k: v.detach().cpu() for k, v in ema_state.items()}
+        _atomic_torch_save(ep0_payload, local_best)
+        if local_best != save_dir / "best.pt":
+            _atomic_torch_save(ep0_payload, save_dir / "best.pt")
+        print(
+            f"[ep 00/{total_epochs:02d} INIT] val={ep0_loss:.4f} "
+            f"(loud={ep0_avg.get('loudness', 0):.4f}, mix={ep0_avg.get('mix_stft', 0):.4f}) | "
+            f"Δoracle={ep0_loss - oracle_loss0:+.4f} (*init_best*)",
             flush=True,
         )
     amp_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
@@ -358,31 +494,40 @@ def run_v3_training(args: argparse.Namespace) -> None:
                 if best_src.is_file():
                     best_ckpt = torch.load(best_src, map_location="cpu", weights_only=False)
                     getattr(model, "_orig_mod", model).load_state_dict(best_ckpt["model_state_dict"])
+                    if ema_decay > 0.0:
+                        ema_state = _init_ema_from_model()
                     print(
                         f"[voxglue.train_v3] reloaded Stage-1 best checkpoint ({best_src}, "
                         f"val={best_ckpt.get('best_val_loss')}) for Stage-2 polish",
                         flush=True,
                     )
+                s2_lr_init = cfg.training.lr * float(cfg.training.stage2_lr_scale)
                 for pg in optimizer.param_groups:
-                    pg["lr"] = cfg.training.lr * 0.12
+                    pg["lr"] = s2_lr_init
                 scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-                    optimizer, T_max=max(1, total_stage2), eta_min=cfg.training.lr * 0.02
+                    optimizer, T_max=max(1, total_stage2), eta_min=s2_lr_init * 0.15
                 )
                 stage2_lr_reset = True
                 print(
-                    f"[voxglue.train_v3] === Entering Stage 2B (100% pure lossless true_stem polish, "
-                    f"lr={cfg.training.lr * 0.12:.2e} -> {cfg.training.lr * 0.02:.2e}) ===",
+                    f"[voxglue.train_v3] === Entering Stage 2B (true_stem polish, "
+                    f"replay={cfg.training.stage2_replay_ratio:.2f}, "
+                    f"lr={s2_lr_init:.2e} -> {s2_lr_init * 0.15:.2e}) ===",
                     flush=True,
                 )
 
             if in_stage2:
                 s2_repeats = max(1, int(cfg.training.stage2_repeats_per_epoch))
-                s2_data = ConcatDataset([stage2_ds] * s2_repeats) if s2_repeats > 1 else stage2_ds
+                s2_indices = stage1_ds.build_stage2_indices(
+                    repeats=s2_repeats,
+                    replay_ratio=float(cfg.training.stage2_replay_ratio),
+                    true_stem_ratio=cfg.training.true_stem_ratio,
+                    studio_fx_ratio=cfg.training.studio_fx_ratio,
+                )
                 train_loader = DataLoader(
-                    s2_data,
+                    Subset(stage1_ds, s2_indices),
                     batch_size=cfg.training.batch_size,
-                    shuffle=True,
-                    drop_last=len(s2_data) >= cfg.training.batch_size,
+                    shuffle=False,
+                    drop_last=len(s2_indices) >= cfg.training.batch_size,
                     num_workers=0,
                     pin_memory=device.type == "cuda",
                 )
@@ -472,6 +617,7 @@ def run_v3_training(args: argparse.Namespace) -> None:
                         eff_mask_db,
                         prob=eff_mask_prob,
                         return_target=True,
+                        linear_eq_only=cfg.training.bgm_mask_linear_only,
                     )
                 else:
                     bgm_in, bgm_cut_tgt = bgm_st, None
@@ -517,8 +663,10 @@ def run_v3_training(args: argparse.Namespace) -> None:
                     scaler.scale(loss).backward()
                     scaler.unscale_(optimizer)
                     torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.training.grad_clip_norm)
+                    old_scale = float(scaler.get_scale())
                     scaler.step(optimizer)
                     scaler.update()
+                    step_ok = float(scaler.get_scale()) >= old_scale
                 else:
                     pi, r_all, e_all, c_all, g_all = model.forward_all_experts(features)
                     loss, metrics = criterion.forward_moe(
@@ -543,6 +691,16 @@ def run_v3_training(args: argparse.Namespace) -> None:
                     loss.backward()
                     torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.training.grad_clip_norm)
                     optimizer.step()
+                    step_ok = True
+
+                if ema_state is not None and step_ok:
+                    with torch.no_grad():
+                        raw_m = getattr(model, "_orig_mod", model)
+                        for k, v in raw_m.state_dict().items():
+                            if v.is_floating_point():
+                                ema_state[k].mul_(ema_decay).add_(v.detach().float(), alpha=1.0 - ema_decay)
+                            else:
+                                ema_state[k].copy_(v)
 
                 n_steps += 1
                 for k, v in metrics.items():
@@ -556,87 +714,33 @@ def run_v3_training(args: argparse.Namespace) -> None:
             train_avg: dict[str, Any] = {k: v / max(1, n_steps) for k, v in train_totals.items()}
             train_avg["expert_resp"] = [round(x / max(1, n_steps), 3) for x in resp_acc]
 
-            # Deterministic lossless gold validation using single-pass exact Top-1 selection
-            model.eval()
-            val_totals: dict[str, float] = {}
-            val_pi_acc = [0.0] * cfg.model.num_experts
-            val_items = 0
-            preview_payload: tuple[str, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
-            rng_devices = [device] if device.type == "cuda" else []
-            with torch.random.fork_rng(devices=rng_devices), torch.no_grad():
-                torch.manual_seed(20261224)
-                if device.type == "cuda":
-                    torch.cuda.manual_seed_all(20261224)
-                for batch in val_loader:
-                    v_mono = batch["vocal_mono"].to(device, non_blocking=True)
-                    v_tgt = batch["vocal_stereo"].to(device, non_blocking=True)
-                    bgm_st = batch["bgm_stereo"].to(device, non_blocking=True)
-                    mix_tgt = batch["mix_stereo"].to(device, non_blocking=True)
+            # Deterministic lossless gold validation using single-pass exact/soft Top-1 selection
+            val_avg_raw, preview_raw = _run_val_pass(epoch)
+            val_loss_raw = float(val_avg_raw.get("loss", math.inf))
+            val_avg = val_avg_raw
+            preview_payload = preview_raw
+            used_ema_for_best = False
 
-                    if gpu_varispeed:
-                        v_mono, v_tgt, bgm_st, mix_tgt = apply_covariant_varispeed_batch(
-                            v_mono,
-                            v_tgt,
-                            bgm_st,
-                            mix_tgt,
-                            max_semitones=0.0,
-                            target_samples=cfg.audio.window_samples,
-                            deterministic=True,
-                        )
+            if ema_state is not None:
+                raw_backup = {k: v.detach().clone() for k, v in raw_m.state_dict().items()}
+                raw_m.load_state_dict(
+                    {k: ema_state[k].to(dtype=v.dtype) for k, v in raw_backup.items()},
+                    strict=True,
+                )
+                val_avg_ema, preview_ema = _run_val_pass(epoch)
+                val_loss_ema = float(val_avg_ema.get("loss", math.inf))
+                raw_m.load_state_dict(raw_backup, strict=True)
+                del raw_backup
+                val_avg_raw["val_loss_raw"] = round(val_loss_raw, 5)
+                val_avg_raw["val_loss_ema"] = round(val_loss_ema, 5)
+                val_avg_ema["val_loss_raw"] = round(val_loss_raw, 5)
+                val_avg_ema["val_loss_ema"] = round(val_loss_ema, 5)
+                if val_loss_ema < val_loss_raw:
+                    val_avg = val_avg_ema
+                    preview_payload = preview_ema
+                    used_ema_for_best = True
 
-                    vocal_dry = val_degrader(v_mono)
-                    if cfg.audio.pre_anchor_vocal_lufs:
-                        vocal_in, _ = apply_vocal_pre_anchor(
-                            vocal_dry,
-                            bgm_st,
-                            sample_rate_hz=cfg.audio.sample_rate_hz,
-                            target_db=cfg.audio.pre_anchor_target_db,
-                        )
-                    else:
-                        vocal_in = vocal_dry
-                    features = extractor.extract(vocal_in, bgm_st)
-                    router_logits, pi, r_all, e_all, c_all, g_all = getattr(model, "_orig_mod", model)._forward_core(features)
-                    if cfg.model.infer_moe_tau > 0.0:
-                        w_inf = torch.softmax(
-                            router_logits / float(cfg.model.infer_moe_tau), dim=-1
-                        ).to(dtype=r_all.dtype)
-                        r_db = (r_all * w_inf.unsqueeze(-1).unsqueeze(-1)).sum(dim=1)
-                        e_db = (e_all * w_inf.unsqueeze(-1).unsqueeze(-1)).sum(dim=1)
-                        c_db = (c_all * w_inf.unsqueeze(-1).unsqueeze(-1)).sum(dim=1)
-                        g_p = (g_all * w_inf.unsqueeze(-1)).sum(dim=1)
-                    else:
-                        top1 = torch.argmax(pi, dim=-1)
-                        b_idx = torch.arange(pi.shape[0], device=pi.device)
-                        r_db = r_all[b_idx, top1]
-                        e_db = e_all[b_idx, top1]
-                        c_db = c_all[b_idx, top1]
-                        g_p = g_all[b_idx, top1]
-                    mix_pred, voc_wet, _ = console(
-                        vocal_in.float(), bgm_st.float(), r_db.float(), e_db.float(), c_db.float(), g_p.float()
-                    )
-                    _, v_metrics = criterion(
-                        mix_pred, mix_tgt.float(), voc_wet, v_tgt.float(), r_db.float(), c_db.float(), e_db.float()
-                    )
-                    bsz = int(vocal_dry.shape[0])
-                    val_items += bsz
-                    for k, v in v_metrics.items():
-                        val_totals[k] = val_totals.get(k, 0.0) + float(v) * bsz
-                    mean_pi = pi.mean(dim=0)
-                    for mi in range(cfg.model.num_experts):
-                        val_pi_acc[mi] += float(mean_pi[mi].item()) * bsz
-
-                    if preview_payload is None and (epoch == 1 or epoch % 5 == 0 or epoch == total_epochs):
-                        preview_payload = (
-                            f"epoch_{epoch:03d}",
-                            vocal_dry[:1].detach().cpu(),
-                            bgm_st[:1].detach().cpu(),
-                            mix_pred[:1].detach().cpu(),
-                            mix_tgt[:1].detach().cpu(),
-                        )
-
-            val_avg: dict[str, Any] = {k: v / max(1, val_items) for k, v in val_totals.items()}
-            val_avg["expert_pi"] = [round(x / max(1, val_items), 3) for x in val_pi_acc]
-
+            val_avg["used_ema"] = used_ema_for_best
             val_loss = float(val_avg.get("loss", math.inf))
             raw_loss = float(val_anchors["raw_dry_sum"]["loss"])
             blind_loss = float(val_anchors["blind_lufs_sum"]["loss"])
@@ -677,9 +781,19 @@ def run_v3_training(args: argparse.Namespace) -> None:
                 pending_save_fut = None
 
             cpu_model_state = {
-                k: v.detach().cpu() for k, v in getattr(model, "_orig_mod", model).state_dict().items()
+                k: v.detach().cpu() for k, v in raw_m.state_dict().items()
             }
-            ckpt_payload = {
+            cpu_ema_state = (
+                {k: v.detach().cpu() for k, v in ema_state.items()}
+                if ema_state is not None
+                else None
+            )
+            best_export_state = (
+                {k: cpu_ema_state[k].to(dtype=v.dtype) for k, v in cpu_model_state.items()}
+                if (used_ema_for_best and cpu_ema_state is not None)
+                else cpu_model_state
+            )
+            ckpt_payload: dict[str, Any] = {
                 "epoch": epoch,
                 "best_val_loss": best_val_loss,
                 "model_state_dict": cpu_model_state,
@@ -688,9 +802,14 @@ def run_v3_training(args: argparse.Namespace) -> None:
                 "val_anchors": val_anchors,
                 "history": list(history),
             }
+            if cpu_ema_state is not None:
+                ckpt_payload["ema_state_dict"] = cpu_ema_state
             _atomic_torch_save(ckpt_payload, local_latest)
             if is_best:
-                _atomic_torch_save(ckpt_payload, local_best)
+                best_payload = dict(ckpt_payload)
+                best_payload["model_state_dict"] = best_export_state
+                best_payload["used_ema"] = used_ema_for_best
+                _atomic_torch_save(best_payload, local_best)
 
             sync_latest = local_latest != drive_latest and (epoch % 3 == 0 or epoch == total_epochs)
             sync_best = is_best and (local_best != save_dir / "best.pt")
@@ -707,7 +826,7 @@ def run_v3_training(args: argparse.Namespace) -> None:
                 do_latest: bool = sync_latest,
                 do_best: bool = sync_best,
                 do_export: bool = do_periodic_export,
-                state_cpu: dict[str, torch.Tensor] | None = cpu_model_state if do_periodic_export else None,
+                state_cpu: dict[str, torch.Tensor] | None = best_export_state if do_periodic_export else None,
             ) -> None:
                 _atomic_write_text(hist_str, save_dir / "history.json")
                 if prev is not None:
@@ -727,10 +846,11 @@ def run_v3_training(args: argparse.Namespace) -> None:
 
             pending_save_fut = save_pool.submit(_async_drive_sync)
 
+            ema_tag = f" [{'EMA' if used_ema_for_best else 'raw'}]" if ema_state is not None else ""
             print(
                 f"[ep {epoch:02d}/{total_epochs:02d} {'S2' if in_stage2 else 'S1'}] {elapsed:.1f}s | "
                 f"tau={tau:.2f} | train={train_avg.get('loss', 0):.4f} | "
-                f"val={val_loss:.4f} (loud={val_avg.get('loudness', 0):.4f}, mix={val_avg.get('mix_stft', 0):.4f}) | "
+                f"val={val_loss:.4f}{ema_tag} (loud={val_avg.get('loudness', 0):.4f}, mix={val_avg.get('mix_stft', 0):.4f}) | "
                 f"Δblind={delta_blind:+.4f} ({pct_blind:+.1f}%) | Δoracle={delta_oracle:+.4f} ({pct_oracle:+.1f}%) "
                 f"| exp_resp={train_avg['expert_resp']} {'(*best*)' if is_best else ''}",
                 flush=True,
@@ -768,6 +888,8 @@ def main() -> None:
     parser.add_argument("--moe-tau-start", type=float, default=None)
     parser.add_argument("--moe-tau-end", type=float, default=None)
     parser.add_argument("--stage2-repeats", type=int, default=None)
+    parser.add_argument("--stage2-replay-ratio", type=float, default=None)
+    parser.add_argument("--ema-decay", type=float, default=None)
     parser.add_argument("--max-draws-per-epoch", type=int, default=2400)
     parser.add_argument("--compile", action="store_true")
     args = parser.parse_args()

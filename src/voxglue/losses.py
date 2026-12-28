@@ -13,6 +13,7 @@ from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
 from voxglue.config import LossWeights
 from voxglue.dsp import build_log_freq_basis
+from voxglue.features import build_erb_filterbank
 
 EPS = 1e-7
 
@@ -393,6 +394,69 @@ def active_vocal_db_loss_per_item(
     return 0.25 * F.smooth_l1_loss(p_active_db, cached["t_active_db"], beta=1.0, reduction="none")
 
 
+def active_mix_db_loss_per_item(
+    pred_stereo: torch.Tensor, cached: dict[str, Any]
+) -> torch.Tensor:
+    """Per-item `(B,)` active 200 ms mix dB placement Smooth-L1 loss (`v4.3`)."""
+    p_pow = pred_stereo.float().square().mean(dim=1, keepdim=True)
+    p_env = F.avg_pool1d(
+        p_pow, kernel_size=int(cached["win_len"]), stride=int(cached["hop_len"])
+    ).clamp_min(EPS)
+    w_norm = cached["w_norm"]
+    p_active_db = 10.0 * torch.log10((p_env * w_norm).sum(dim=-1).squeeze(1).clamp_min(EPS))
+    return 0.25 * F.smooth_l1_loss(p_active_db, cached["t_active_db"], beta=0.75, reduction="none")
+
+
+class ErbPerceptualAndModulationLoss(nn.Module):
+    """64-ERB log-power perceptual loss + syllable-rate temporal diff modulation loss (`v4.3`)."""
+
+    def __init__(
+        self,
+        sample_rate_hz: int = 48_000,
+        n_fft: int = 1024,
+        hop_length: int = 512,
+        num_bands: int = 64,
+    ) -> None:
+        super().__init__()
+        self.n_fft = n_fft
+        self.hop_length = hop_length
+        fb = build_erb_filterbank(sample_rate_hz, n_fft, num_bands)  # (n_freqs, num_bands)
+        self.register_buffer("erb_fb_t", fb.transpose(0, 1).float().contiguous(), persistent=False)
+        self.register_buffer("window", torch.hann_window(n_fft), persistent=False)
+
+    def _log_erb_env(self, stereo: torch.Tensor, floor: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        mid = 0.5 * (stereo[:, 0, :] + stereo[:, 1, :]).float()
+        win = self.window.to(device=stereo.device, dtype=torch.float32)
+        fb_t = self.erb_fb_t.to(device=stereo.device, dtype=torch.float32)
+        if mid.shape[-1] < self.n_fft:
+            mid = F.pad(mid, (0, self.n_fft - mid.shape[-1]))
+        spec = torch.stft(mid, self.n_fft, self.hop_length, window=win, return_complex=True)
+        pow_spec = (spec.real.square() + spec.imag.square()) / float(self.n_fft)
+        erb_pow = torch.matmul(fb_t, pow_spec)  # (B, 64, T)
+        if floor is None:
+            ref_pow = erb_pow.mean(dim=(1, 2), keepdim=True).clamp_min(1e-6)
+            floor = (ref_pow * 1e-5).clamp_min(1e-6)
+        return torch.log(torch.maximum(erb_pow, floor)), floor
+
+    @torch.no_grad()
+    def precompute_targets(self, target_stereo: torch.Tensor) -> dict[str, torch.Tensor]:
+        t_log, fl = self._log_erb_env(target_stereo, floor=None)
+        t_diff = torch.diff(t_log, dim=-1) if t_log.shape[-1] >= 2 else t_log.new_zeros((t_log.shape[0], t_log.shape[1], 1))
+        return {"t_log": t_log, "t_diff": t_diff, "floor": fl}
+
+    def forward_per_item(
+        self, pred_stereo: torch.Tensor, cached: dict[str, torch.Tensor]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        p_log, _ = self._log_erb_env(pred_stereo, floor=cached["floor"])
+        erb_l1 = (p_log - cached["t_log"]).abs().mean(dim=(1, 2))
+        if p_log.shape[-1] >= 2:
+            p_diff = torch.diff(p_log, dim=-1)
+            mod_l1 = (p_diff - cached["t_diff"]).abs().mean(dim=(1, 2))
+        else:
+            mod_l1 = erb_l1.new_zeros(erb_l1.shape)
+        return erb_l1, mod_l1
+
+
 class StereoSpaceEnvelopeLoss(nn.Module):
     """Phase-invariant 16-band x ~85 ms coarse Mid/Side decay envelope loss (Issue #2).
 
@@ -498,6 +562,11 @@ class VoxGlueLoss(nn.Module):
         self.space_env = (
             StereoSpaceEnvelopeLoss(sample_rate_hz=sample_rate_hz)
             if self.w.stereo_space_env > 0.0
+            else None
+        )
+        self.erb_mod = (
+            ErbPerceptualAndModulationLoss(sample_rate_hz=sample_rate_hz)
+            if (self.w.erb_stft_aux > 0.0 or self.w.modulation_env_aux > 0.0)
             else None
         )
 
@@ -619,6 +688,17 @@ class VoxGlueLoss(nn.Module):
             if (self.w.vocal_lufs_balance_aux > 0.0 and has_any_true)
             else None
         )
+        cached_mix_active_db = (
+            precompute_active_vocal_db_targets(mix_target, self.sample_rate_hz)
+            if self.w.mix_lufs_balance_aux > 0.0
+            else None
+        )
+        cached_erb_mix = self.erb_mod.precompute_targets(mix_target) if self.erb_mod is not None else None
+        cached_erb_voc = (
+            self.erb_mod.precompute_targets(vocal_target_stereo)
+            if (self.erb_mod is not None and has_any_true)
+            else None
+        )
         cached_space_targets = (
             self.space_env.precompute_targets(vocal_target_stereo)
             if (self.space_env is not None and has_any_true)
@@ -678,6 +758,19 @@ class VoxGlueLoss(nn.Module):
             if cached_voc_active_db is not None:
                 voc_bal_l = active_vocal_db_loss_per_item(voc_wet, cached_voc_active_db) * t_mask
                 tot_l = tot_l + self.w.vocal_lufs_balance_aux * voc_bal_l
+            if cached_mix_active_db is not None:
+                mix_bal_l = active_mix_db_loss_per_item(mix_p, cached_mix_active_db)
+                tot_l = tot_l + self.w.mix_lufs_balance_aux * mix_bal_l
+            if self.erb_mod is not None and cached_erb_mix is not None:
+                e_mix, m_mix = self.erb_mod.forward_per_item(mix_p, cached_erb_mix)
+                if cached_erb_voc is not None:
+                    e_voc, m_voc = self.erb_mod.forward_per_item(voc_wet, cached_erb_voc)
+                    e_l = 0.60 * e_mix + 0.40 * e_voc * t_mask
+                    m_l = 0.60 * m_mix + 0.40 * m_voc * t_mask
+                else:
+                    e_l = e_mix
+                    m_l = m_mix
+                tot_l = tot_l + self.w.erb_stft_aux * e_l + self.w.modulation_env_aux * m_l
             if self.w.comp_squash_reg > 0.0:
                 comp_th_db = -28.0 + 18.0 * g_eff[:, 2].clamp(0.0, 1.0)
                 tot_l = tot_l + self.w.comp_squash_reg * F.relu(-22.5 - comp_th_db).square()
@@ -694,11 +787,35 @@ class VoxGlueLoss(nn.Module):
                 tot_l = tot_l + self.w.stereo_space_env * space_l
             if cut_tgt_f is not None:
                 if self.w.bgm_cut_huber:
-                    w_cut = torch.where(
+                    has_syn = (cut_tgt_f.amax(dim=(1, 2), keepdim=True) > 0.05).float()
+                    hop_f = int(getattr(console, "hop_length", 960))
+                    t_f = int(c_db.shape[1])
+                    usable_f = min(int(v_in.shape[-1]), t_f * hop_f)
+                    n_vf = usable_f // max(1, hop_f)
+                    if n_vf >= 1:
+                        v_frm = (
+                            v_in[:, : n_vf * hop_f]
+                            .float()
+                            .view(bsz, n_vf, hop_f)
+                            .square()
+                            .mean(dim=-1)
+                            .clamp_min(EPS)
+                            .sqrt()
+                        )
+                        if n_vf < t_f:
+                            v_frm = F.pad(v_frm, (0, t_f - n_vf))
+                    else:
+                        v_frm = c_db.new_zeros((bsz, t_f))
+                    v_ref = v_frm.amax(dim=-1, keepdim=True).clamp_min(1e-5)
+                    v_sil = (v_frm < 0.06 * v_ref).float().unsqueeze(-1)
+                    w_syn = torch.where(
                         cut_tgt_f > 0.05,
                         torch.full_like(cut_tgt_f, float(self.w.bgm_cut_pos_weight)),
                         torch.ones_like(cut_tgt_f),
                     )
+                    # Augmented items: asymmetric weighted Huber; un-augmented real mixes:
+                    # zero penalty during active singing, 0.5 penalty only in silent pauses.
+                    w_cut = has_syn * w_syn + (1.0 - has_syn) * (0.5 * v_sil)
                     cut_aux_l = (
                         F.smooth_l1_loss(c_db, cut_tgt_f, beta=0.25, reduction="none") * w_cut
                     ).mean(dim=(1, 2))

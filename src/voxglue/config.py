@@ -52,6 +52,7 @@ class AudioConfig:
     feature_set: str = "v3"  # "v3" (134-dim) | "v4" (171-dim 2ch M/S + sibilance + anchors)
     pre_anchor_vocal_lufs: bool = False  # v4.1: blind K-weighted vocal pre-anchoring before extractor/console
     pre_anchor_target_db: float = -1.5
+    active_v_p90: bool = False  # v4.3: relative active-frame vocal P90 anchor (>= v_max - 26 dB)
 
     @property
     def window_samples(self) -> int:
@@ -126,6 +127,10 @@ class ModelConfig:
     rider_gate_rel_offset: float = 0.68  # v4.2b: relative dB/25 threshold offset for rider activity gate
     rider_gate_voicing_weight: float = 0.80  # v4.2b: voicing confidence blend in rider gate
     softplus_bgm_carver: bool = False  # v4.2 P2a: smooth unit-beta softplus(3*x)/3 BGM Mid carver
+    voiced_masking_ctx: bool = False  # v4.3: vocal-activity-weighted BGM context in mask_ctx
+    smooth_output_lpf: bool = False  # v4.3: non-persistent 5-tap smoothing LPF on rider_db & bgm_mid_cut_db
+    bgm_cut_init_bias: float = -0.80  # v4.3: initial softplus bgm_cut_head bias (-0.15 wakes gradients)
+    console_v43: bool = False  # v4.3: 31-tap Blackman-sinc de-esser + relative gate + active comp makeup
 
 
 @dataclass
@@ -138,6 +143,9 @@ class LossWeights:
     vocal_loudness: float = 0.0
     vocal_contour_aux: float = 0.0  # v4.1: voiced zero-mean dynamic vocal contour aux loss
     vocal_lufs_balance_aux: float = 0.0  # v4.2 P0: active-voiced 200ms vocal dB placement Smooth-L1 aux
+    mix_lufs_balance_aux: float = 0.0  # v4.3: active 200ms mix dB placement Smooth-L1 aux
+    erb_stft_aux: float = 0.0  # v4.3: 64-ERB perceptual log-power L1 aux
+    modulation_env_aux: float = 0.0  # v4.3: 64-ERB syllable-rate temporal diff modulation L1 aux
     comp_squash_reg: float = 0.0  # v4.2 P0: gentle hinge preventing comp_thresh_db < -22.5 dB
     stereo_space_env: float = 0.0
     bgm_cut_aux: float = 0.0
@@ -158,6 +166,7 @@ class TrainingConfig:
     phrase_step_aug_db: float = 0.0  # v4.1: piecewise-smooth intra-window phrase step dynamics (±dB)
     bgm_mid_mask_aug_db: float = 0.0
     bgm_mid_mask_prob: float = 0.30
+    bgm_mask_linear_only: bool = False  # v4.3: skip non-invertible tanh Mid compression in masking aug
     gate_pseudo_spatial: bool = False
     varispeed_semitones: float = 0.0
     batch_size: int = 12
@@ -166,6 +175,9 @@ class TrainingConfig:
     epochs: int = 60
     stage2_true_stem_epochs: int = 0
     stage2_repeats_per_epoch: int = 1  # v4.2 P4: repeats of pure commercial true_stem windows per Stage-2 epoch
+    stage2_replay_ratio: float = 0.0  # v4.3: Stage-1 replay mixture ratio inside Stage-2 polish
+    stage2_lr_scale: float = 0.12  # v4.3: Stage-2 initial LR multiplier relative to training.lr
+    ema_decay: float = 0.0  # v4.3: FP32 EMA weight decay (e.g. 0.995; 0.0 disables)
     true_stem_ratio: float = 0.28  # v4.2 P4: Stage-1 commercial true_stem sampling ratio
     studio_fx_ratio: float = 0.22  # v4.2 P4: Stage-1 synthetic studio_fx sampling ratio
     moe_tau_start: float = 0.45
@@ -235,6 +247,10 @@ class VoxGlueConfig:
             "globalMaskingSkip": self.model.global_masking_skip,
             "voicedGatedRider": self.model.voiced_gated_rider,
             "softplusBgmCarver": self.model.softplus_bgm_carver,
+            "activeVP90": self.audio.active_v_p90,
+            "voicedMaskingCtx": self.model.voiced_masking_ctx,
+            "smoothOutputLpf": self.model.smooth_output_lpf,
+            "consoleV43": self.model.console_v43,
             "useRefStream": self.audio.use_ref_stream,
             "numExperts": self.model.num_experts,
             "vocalProfile": self.training.vocal_profile,

@@ -248,6 +248,7 @@ def apply_bgm_mid_masking_aug(
     max_boost_db: float,
     prob: float = 0.30,
     return_target: bool = False,
+    linear_eq_only: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Applies vocal-activity-gated minimum-phase Mid-presence congestion to `bgm_stereo`.
 
@@ -304,7 +305,7 @@ def apply_bgm_mid_masking_aug(
         hop_length=hop_eq,
     )
     # Mild low-crest karaoke density cue on Mid ONLY during active singing (preserving RMS anchor)
-    if int(getattr(console, "console_version", 1)) >= 4:
+    if not linear_eq_only and int(getattr(console, "console_version", 1)) >= 4:
         mid_rms = bgm_mid_boosted.float().square().mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-4)
         drive = 1.65 / (mid_rms * 3.2).clamp_min(1e-3)
         comp_mid = torch.tanh(bgm_mid_boosted.float() * drive) / drive

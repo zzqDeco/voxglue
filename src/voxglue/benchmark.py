@@ -221,8 +221,8 @@ def apply_vocal_pre_anchor(
     rms_b_act = torch.sqrt((b_frm.square() * b_mask).sum(dim=-1) / b_mask.sum(dim=-1).clamp_min(1.0))
 
     target_ratio = 10.0 ** (float(target_db) / 20.0)
-    min_gain = 10.0 ** (-30.0 / 20.0)
-    max_gain = 10.0 ** (30.0 / 20.0)
+    min_gain = 10.0 ** (-40.0 / 20.0)
+    max_gain = 10.0 ** (40.0 / 20.0)
     valid_v = (v_q90.squeeze(-1) > 1e-8) & (rms_v_act > 1e-12) & (rms_b_act > 1e-12)
     g_pre = torch.where(
         valid_v,

@@ -187,6 +187,8 @@ class MixingExpertBranch(nn.Module):
         global_skip_dim: int = 0,
         voiced_gated_rider: bool = False,
         softplus_bgm_carver: bool = False,
+        bgm_cut_init_bias: float = -0.80,
+        smooth_output_lpf: bool = False,
     ) -> None:
         super().__init__()
         self.eq_pool = eq_pool
@@ -198,6 +200,12 @@ class MixingExpertBranch(nn.Module):
         self.global_skip_dim = int(global_skip_dim)
         self.voiced_gated_rider = bool(voiced_gated_rider)
         self.softplus_bgm_carver = bool(softplus_bgm_carver)
+        self.smooth_output_lpf = bool(smooth_output_lpf)
+        self.register_buffer(
+            "lpf5",
+            torch.tensor([0.10, 0.25, 0.30, 0.25, 0.10], dtype=torch.float32),
+            persistent=False,
+        )
 
         self.tcn1 = GatedDilatedTCNLayer(d_model, dilation=2, dropout=dropout)
         self.tcn2 = GatedDilatedTCNLayer(d_model, dilation=6, dropout=dropout)
@@ -236,7 +244,7 @@ class MixingExpertBranch(nn.Module):
         nn.init.zeros_(self.rider_head[-1].bias)
         nn.init.zeros_(self.vocal_eq_head[-1].bias)
         if self.softplus_bgm_carver:
-            nn.init.constant_(self.bgm_cut_head[-1].bias, -0.80)
+            nn.init.constant_(self.bgm_cut_head[-1].bias, float(bgm_cut_init_bias))
         else:
             nn.init.constant_(self.bgm_cut_head[-1].bias, -0.15 if self.ste_zero_cut else -1.5)
         prior = _EXPERT_GLOBAL_PRIORS[expert_idx % len(_EXPERT_GLOBAL_PRIORS)]
@@ -245,6 +253,23 @@ class MixingExpertBranch(nn.Module):
                 self.global_head[-1].bias.copy_(torch.tensor(prior, dtype=torch.float32))
             else:
                 nn.init.zeros_(self.global_head[-1].bias)
+
+    def _apply_lpf5(self, x: torch.Tensor) -> torch.Tensor:
+        """Non-persistent 5-tap zero-phase smoothing LPF using CoreAI-safe border concat."""
+        t_len = x.shape[1]
+        if t_len < 2:
+            return x
+        left = x[:, :1, :].expand(-1, 2, -1)
+        right = x[:, -1:, :].expand(-1, 2, -1)
+        xp = torch.cat([left, x, right], dim=1)
+        w = self.lpf5.to(device=x.device, dtype=x.dtype)
+        return (
+            w[0] * xp[:, 0:t_len, :]
+            + w[1] * xp[:, 1 : t_len + 1, :]
+            + w[2] * xp[:, 2 : t_len + 2, :]
+            + w[3] * xp[:, 3 : t_len + 3, :]
+            + w[4] * xp[:, 4 : t_len + 4, :]
+        )
 
     def forward(
         self,
@@ -269,12 +294,22 @@ class MixingExpertBranch(nn.Module):
             r_voiced_zero = (r_u - (r_u * w2).sum(dim=1, keepdim=True)) * v_gate
             r_scale = r_voiced_zero.abs().amax(dim=1, keepdim=True).clamp_min(1.0)
             rider_db = self.rider_max_db * (r_voiced_zero / r_scale)
+            if self.smooth_output_lpf:
+                r_lp = self._apply_lpf5(rider_db)
+                r_sm = (r_lp - (r_lp * w2).sum(dim=1, keepdim=True)) * v_gate
+                r_sm_scale = r_sm.abs().amax(dim=1, keepdim=True).clamp_min(self.rider_max_db)
+                rider_db = r_sm * (self.rider_max_db / r_sm_scale)
         else:
             r_centered = r_raw - r_raw.mean(dim=1, keepdim=True)
             r_u = torch.tanh(r_centered)
             r_zero = r_u - r_u.mean(dim=1, keepdim=True)
             r_scale = r_zero.abs().amax(dim=1, keepdim=True).clamp_min(1.0)
             rider_db = self.rider_max_db * (r_zero / r_scale)
+            if self.smooth_output_lpf:
+                r_lp = self._apply_lpf5(rider_db)
+                r_sm = r_lp - r_lp.mean(dim=1, keepdim=True)
+                r_sm_scale = r_sm.abs().amax(dim=1, keepdim=True).clamp_min(self.rider_max_db)
+                rider_db = r_sm * (self.rider_max_db / r_sm_scale)
         h_eq = F.avg_pool1d(
             h.transpose(1, 2),
             kernel_size=self.eq_pool,
@@ -293,6 +328,8 @@ class MixingExpertBranch(nn.Module):
             bgm_mid_cut_db = self.bgm_mid_cut_max_db * pos_cut
         else:
             bgm_mid_cut_db = self.bgm_mid_cut_max_db * torch.sigmoid(self.bgm_cut_head(dyn_in))
+        if self.smooth_output_lpf:
+            bgm_mid_cut_db = self._apply_lpf5(bgm_mid_cut_db).clamp(0.0, self.bgm_mid_cut_max_db)
 
         if self.global_skip_dim > 0 and global_skip is not None:
             g_in = torch.cat([h.mean(dim=1), h.amax(dim=1), global_skip], dim=-1)
@@ -328,6 +365,7 @@ class VoxGlueMoENet(nn.Module):
         self.rider_gate_rel_offset = float(m.rider_gate_rel_offset)
         self.rider_gate_voicing_weight = float(m.rider_gate_voicing_weight)
         self.use_softplus_bgm_carver = bool(m.softplus_bgm_carver)
+        self.use_voiced_masking_ctx = bool(m.voiced_masking_ctx and a.feature_set == "v4")
         self.mask_ctx_dim = 16 if self.use_global_masking_skip else 0
         self.dyn_global_dim = 48 if (self.use_global_masking_skip and self.use_dyn_skip) else 0
         self.global_skip_dim = self.mask_ctx_dim + self.dyn_global_dim
@@ -419,6 +457,8 @@ class VoxGlueMoENet(nn.Module):
                     global_skip_dim=self.global_skip_dim,
                     voiced_gated_rider=self.use_voiced_gated_rider,
                     softplus_bgm_carver=self.use_softplus_bgm_carver,
+                    bgm_cut_init_bias=m.bgm_cut_init_bias,
+                    smooth_output_lpf=m.smooth_output_lpf,
                 )
                 for i in range(self.num_experts)
             ]
@@ -467,12 +507,20 @@ class VoxGlueMoENet(nn.Module):
             v_sib_m = (v_raw[:, :, 68:69] * w_v).sum(dim=1)
             v_duty = v_gate.mean(dim=1)
             v_p90_m = v_raw[:, :, 69:70].mean(dim=1)
-            b_rms_m = b_raw[:, :, 96:97].mean(dim=1)
-            b_sub_m = b_raw[:, :, 0:9].mean(dim=(1, 2)).unsqueeze(-1)
-            b_body_m = b_raw[:, :, 9:22].mean(dim=(1, 2)).unsqueeze(-1)
-            b_pres_m = b_raw[:, :, 22:36].mean(dim=(1, 2)).unsqueeze(-1)
-            b_air_m = b_raw[:, :, 36:48].mean(dim=(1, 2)).unsqueeze(-1)
-            b_width_m = (b_raw[:, :, 98:99] - b_raw[:, :, 96:97]).mean(dim=1)
+            if self.use_voiced_masking_ctx:
+                b_rms_m = (b_raw[:, :, 96:97] * w_v).sum(dim=1)
+                b_sub_m = (b_raw[:, :, 0:9].mean(dim=-1, keepdim=True) * w_v).sum(dim=1)
+                b_body_m = (b_raw[:, :, 9:22].mean(dim=-1, keepdim=True) * w_v).sum(dim=1)
+                b_pres_m = (b_raw[:, :, 22:36].mean(dim=-1, keepdim=True) * w_v).sum(dim=1)
+                b_air_m = (b_raw[:, :, 36:48].mean(dim=-1, keepdim=True) * w_v).sum(dim=1)
+                b_width_m = ((b_raw[:, :, 98:99] - b_raw[:, :, 96:97]) * w_v).sum(dim=1)
+            else:
+                b_rms_m = b_raw[:, :, 96:97].mean(dim=1)
+                b_sub_m = b_raw[:, :, 0:9].mean(dim=(1, 2)).unsqueeze(-1)
+                b_body_m = b_raw[:, :, 9:22].mean(dim=(1, 2)).unsqueeze(-1)
+                b_pres_m = b_raw[:, :, 22:36].mean(dim=(1, 2)).unsqueeze(-1)
+                b_air_m = b_raw[:, :, 36:48].mean(dim=(1, 2)).unsqueeze(-1)
+                b_width_m = (b_raw[:, :, 98:99] - b_raw[:, :, 96:97]).mean(dim=1)
             mask_ctx = torch.cat(
                 [
                     v_p90_m,
