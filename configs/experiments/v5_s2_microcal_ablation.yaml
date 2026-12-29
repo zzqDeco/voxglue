@@ -1,0 +1,72 @@
+experiment_id: v5_s2_microcal_ablation
+title: "VoxGlue v5 Stage-2 Micro-Calibration Ablation (3 Ep, LR<=1.2e-5, Reset Opt, 55% Replay)"
+remote_prefix: pipeline_v5_s2_microcal
+done_flag: /content/ALL_DONE_V5_S2_MICROCAL
+report_prefix: v5_s2_microcal_issue8_benchmark
+eval_batch_size: 8
+eval_seed: 20261224
+eval_num_previews: 4
+run_level_sweep: true
+
+stages:
+  - name: dfnet3_v5_s2_microcal
+    profile: dfnet3
+    config_relpath: configs/voxglue_v5_dfnet3.yaml
+    epochs: 0
+    stage2_epochs: 3
+    max_draws_per_epoch: 20350
+    stage2_lr: 0.000012
+    new_params_lr_mult: 1.0
+    stage2_reset_optimizer: true
+    stage2_repeats: 1
+    stage2_replay_ratio: 0.55
+    ema_decay: 0.998
+    init_weights_candidates:
+      - /content/work_dfnet3_v5_60ep/best_stage1.pt
+      - /content/local_runs/dfnet3_v5_60ep/best_stage1.pt
+      - /content/drive/MyDrive/VoxGlue/runs/dfnet3_v5_60ep/best_stage1.pt
+
+  - name: general_v5_s2_microcal
+    profile: general
+    config_relpath: configs/voxglue_v5_general.yaml
+    epochs: 0
+    stage2_epochs: 3
+    max_draws_per_epoch: 20350
+    stage2_lr: 0.000012
+    new_params_lr_mult: 1.0
+    stage2_reset_optimizer: true
+    stage2_repeats: 1
+    stage2_replay_ratio: 0.55
+    ema_decay: 0.998
+    init_weights_candidates:
+      - /content/work_general_v5_60ep/best_stage1.pt
+      - /content/local_runs/general_v5_60ep/best_stage1.pt
+      - /content/drive/MyDrive/VoxGlue/runs/general_v5_60ep/best_stage1.pt
+
+baselines:
+  - name: v5_48ep_s1_only
+    metric: stage1_best
+    losses:
+      dfnet3: 1.893627
+    from_runs:
+      dfnet3: dfnet3_v5_60ep
+      general: general_v5_60ep
+  - name: v5_60ep_12s2
+    metric: best
+    losses:
+      dfnet3: 1.891120
+    from_runs:
+      dfnet3: dfnet3_v5_60ep
+      general: general_v5_60ep
+  - name: v5_32ep_warm
+    losses:
+      general: 1.213249
+      dfnet3: 1.900590
+  - name: v5_32ep_scratch
+    losses:
+      general: 1.212663
+      dfnet3: 1.914675
+  - name: v4.3
+    losses:
+      general: 1.222229
+      dfnet3: 1.941657

@@ -11,10 +11,12 @@ from pathlib import Path
 import pytest
 
 from voxglue.colab_ops import (
+    build_arg_parser as build_colab_arg_parser,
     build_mirror_plan,
     build_remote_probe_invocation,
     pack_source_archive,
     resolve_colab_bin,
+    wait_for_local_files,
 )
 from voxglue.experiment import (
     ExperimentSpec,
@@ -22,6 +24,7 @@ from voxglue.experiment import (
     build_comparison_table,
     build_train_v3_command,
     resolve_corpus_dir,
+    resolve_dynamic_baselines,
     should_skip_completed_stage,
     summarize_training_history,
 )
@@ -42,6 +45,7 @@ def test_experiment_yaml_specs_load_and_validate(tmp_path: Path) -> None:
         "v5_32ep_scratch.yaml",
         "v5_32ep_warm_v43.yaml",
         "v5_60ep_scratch.yaml",
+        "v5_s2_microcal_ablation.yaml",
     )
     loaded: dict[str, ExperimentSpec] = {}
     for fname in expected_files:
@@ -73,6 +77,19 @@ def test_experiment_yaml_specs_load_and_validate(tmp_path: Path) -> None:
     assert all(s.lr == pytest.approx(0.000125) for s in spec_warm.stages)
     assert all(s.new_params_lr_mult == pytest.approx(2.0) for s in spec_warm.stages)
     assert all(len(s.init_weights_candidates) == 2 for s in spec_warm.stages)
+
+    spec_mc = loaded["v5_s2_microcal_ablation.yaml"]
+    assert spec_mc.experiment_id == "v5_s2_microcal_ablation"
+    assert [s.name for s in spec_mc.stages] == ["dfnet3_v5_s2_microcal", "general_v5_s2_microcal"]
+    for stage in spec_mc.stages:
+        assert stage.epochs == 0
+        assert stage.stage2_epochs == 3
+        assert stage.stage2_lr == pytest.approx(1.2e-5)
+        assert stage.stage2_reset_optimizer is True
+        assert stage.stage2_repeats == 1
+        assert stage.stage2_replay_ratio == pytest.approx(0.55)
+        assert stage.ema_decay == pytest.approx(0.998)
+        assert len(stage.init_weights_candidates) == 3
 
     bad_yaml = tmp_path / "bad_spec.yaml"
     bad_yaml.write_text(
@@ -268,4 +285,115 @@ def test_ops_pack_source_deterministic_and_mirror_plan(tmp_path: Path) -> None:
     assert "voxglue.remote_agent" in probe_code
     assert "/content/pipeline_v5_60ep.log" in probe_code
     assert "/content/ALL_DONE_V5_60EP" in probe_code
+    assert probe_code
     assert resolve_colab_bin("/custom/bin/colab") == "/custom/bin/colab"
+
+
+def test_stage2_microcal_command_dynamic_baselines_and_queue_wait(tmp_path: Path) -> None:
+    import json
+
+    init_df = tmp_path / "df_s1.pt"
+    init_df.write_bytes(b"ckpt")
+    paths = RuntimePaths(
+        repo_dir=REPO_ROOT,
+        corpus_dir=tmp_path / "corpus",
+        local_corpus_dir=tmp_path / "local_corpus",
+        runs_dir=tmp_path / "runs",
+        work_root=tmp_path / "work",
+        drive_runs_dir=None,
+        report_out_dir=tmp_path / "out",
+    )
+    (paths.local_corpus_dir).mkdir(parents=True)
+    spec_yaml = tmp_path / "mc.yaml"
+    spec_yaml.write_text(
+        f"""
+experiment_id: mc_test
+title: Microcal Test
+remote_prefix: pipe_mc
+done_flag: /tmp/done_mc
+report_prefix: rep_mc
+stages:
+  - name: dfnet3_mc
+    profile: dfnet3
+    config_relpath: configs/voxglue_v5_dfnet3.yaml
+    epochs: 0
+    stage2_epochs: 3
+    stage2_lr: 0.000012
+    stage2_reset_optimizer: true
+    stage2_repeats: 1
+    stage2_replay_ratio: 0.55
+    ema_decay: 0.998
+    init_weights_candidates:
+      - {init_df}
+baselines:
+  - name: v5_48ep_s1_only
+    metric: stage1_best
+    from_runs:
+      dfnet3: dfnet3_v5_60ep
+  - name: v5_60ep_12s2
+    metric: best
+    from_runs:
+      dfnet3: dfnet3_v5_60ep
+""",
+        encoding="utf-8",
+    )
+    spec = ExperimentSpec.from_yaml(spec_yaml)
+    cmd = build_train_v3_command(spec.stages[0], paths)
+    assert cmd[cmd.index("--epochs") + 1] == "0"
+    assert cmd[cmd.index("--stage2-epochs") + 1] == "3"
+    assert cmd[cmd.index("--stage2-lr") + 1] == "1.2e-05"
+    assert "--stage2-reset-optimizer" in cmd
+    assert cmd[cmd.index("--stage2-repeats") + 1] == "1"
+    assert cmd[cmd.index("--stage2-replay-ratio") + 1] == "0.55"
+
+    sib_dir = paths.runs_dir / "dfnet3_v5_60ep"
+    sib_dir.mkdir(parents=True)
+    (sib_dir / "history.json").write_text(
+        json.dumps(
+            [
+                {"epoch": 42, "stage": "stage1_joint_moe", "val": {"loss": 1.893627}},
+                {"epoch": 49, "stage": "stage2_true_polish", "val": {"loss": 1.891120}},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (sib_dir / "benchmark_issue8.json").write_text(
+        json.dumps({"voxglue": {"loss": 1.891120}}),
+        encoding="utf-8",
+    )
+    resolved = resolve_dynamic_baselines(spec.baselines, paths)
+    assert resolved[0].losses["dfnet3"] == pytest.approx(1.893627)
+    assert resolved[1].losses["dfnet3"] == pytest.approx(1.891120)
+
+    # Passive local wait (zero colab calls)
+    f1 = tmp_path / "bench.json"
+    polls = {"n": 0}
+
+    def _sleep(_s: float) -> None:
+        polls["n"] += 1
+        if polls["n"] == 2:
+            f1.write_text('{"ok": true, "padding": "1234567890"}', encoding="utf-8")
+
+    ok = wait_for_local_files([f1], poll_sec=0.01, upstream_pid=1234, sleep_fn=_sleep, pid_alive_fn=lambda _p: True, logger=lambda _m: None)
+    assert ok is True
+    assert polls["n"] == 2
+
+    q_args = build_colab_arg_parser().parse_args(
+        [
+            "queue-and-watch",
+            "--session",
+            "voxglue",
+            "--spec",
+            str(spec_yaml),
+            "--mirror-dir",
+            str(tmp_path),
+            "--wait-for-file",
+            str(f1),
+            "--retire-local-pid",
+            "1234",
+            "--exit-on-complete",
+        ]
+    )
+    assert q_args.exit_on_complete is True
+    assert q_args.retire_local_pid == 1234
+    assert q_args.wait_for_file == [str(f1)]

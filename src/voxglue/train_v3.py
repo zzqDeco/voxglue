@@ -134,6 +134,10 @@ def run_v3_training(args: argparse.Namespace) -> None:
         cfg.training.stage2_repeats_per_epoch = int(args.stage2_repeats)
     if args.stage2_replay_ratio is not None:
         cfg.training.stage2_replay_ratio = float(args.stage2_replay_ratio)
+    if getattr(args, "stage2_lr", None) is not None:
+        cfg.training.stage2_lr = float(args.stage2_lr)
+    if getattr(args, "stage2_reset_optimizer", False):
+        cfg.training.stage2_reset_optimizer = True
     if args.ema_decay is not None:
         cfg.training.ema_decay = float(args.ema_decay)
 
@@ -547,6 +551,7 @@ def run_v3_training(args: argparse.Namespace) -> None:
         ep0_avg, _ = _run_val_pass(0)
         ep0_loss = float(ep0_avg.get("loss", math.inf))
         ep0_init_val_loss = ep0_loss
+        history.append({"epoch": 0, "in_stage2": False, "stage": "init_anchor", "val": ep0_avg})
         oracle_loss0 = float(val_anchors["oracle_gain_sum"]["loss"])
         print(
             f"[ep 00/{total_epochs:02d} INIT] val={ep0_loss:.4f} "
@@ -571,45 +576,62 @@ def run_v3_training(args: argparse.Namespace) -> None:
             t0 = time.perf_counter()
             in_stage2 = epoch > total_stage1
             if in_stage2 and not stage2_lr_reset:
-                reloaded_s1 = False
-                for best_src in (local_best_s1, save_dir / "best_stage1.pt", local_best, save_dir / "best.pt"):
-                    if not best_src.is_file():
-                        continue
-                    best_ckpt = torch.load(best_src, map_location="cpu", weights_only=False)
-                    ck_ep = int(best_ckpt.get("epoch", 0))
-                    if ck_ep < 1:
+                is_first_s2_epoch = epoch == total_stage1 + 1
+                if is_first_s2_epoch:
+                    reloaded_s1 = False
+                    for best_src in (local_best_s1, save_dir / "best_stage1.pt", local_best, save_dir / "best.pt"):
+                        if not best_src.is_file():
+                            continue
+                        best_ckpt = torch.load(best_src, map_location="cpu", weights_only=False)
+                        ck_ep = int(best_ckpt.get("epoch", 0))
+                        if ck_ep < 1:
+                            print(
+                                f"[voxglue.train_v3] skipping untrained ep={ck_ep} checkpoint ({best_src}) for Stage-2 reload",
+                                flush=True,
+                            )
+                            continue
+                        getattr(model, "_orig_mod", model).load_state_dict(best_ckpt["model_state_dict"])
+                        if ema_decay > 0.0:
+                            ema_state = _init_ema_from_model()
+                            ema_steps = 10_000
                         print(
-                            f"[voxglue.train_v3] skipping untrained ep={ck_ep} checkpoint ({best_src}) for Stage-2 reload",
+                            f"[voxglue.train_v3] reloaded trained Stage-1 best checkpoint ({best_src}, "
+                            f"ep={ck_ep}, val={best_ckpt.get('best_s1_val_loss', best_ckpt.get('best_val_loss'))}) for Stage-2 polish",
                             flush=True,
                         )
-                        continue
-                    getattr(model, "_orig_mod", model).load_state_dict(best_ckpt["model_state_dict"])
-                    if ema_decay > 0.0:
-                        ema_state = _init_ema_from_model()
-                        ema_steps = 10_000
-                    print(
-                        f"[voxglue.train_v3] reloaded trained Stage-1 best checkpoint ({best_src}, "
-                        f"ep={ck_ep}, val={best_ckpt.get('best_s1_val_loss', best_ckpt.get('best_val_loss'))}) for Stage-2 polish",
-                        flush=True,
-                    )
-                    reloaded_s1 = True
-                    break
-                if not reloaded_s1:
-                    print(
-                        "[voxglue.train_v3] keeping live end-of-Stage-1 weights in memory for Stage-2 polish",
-                        flush=True,
-                    )
-                s2_lr_init = cfg.training.lr * float(cfg.training.stage2_lr_scale)
+                        reloaded_s1 = True
+                        break
+                    if not reloaded_s1:
+                        print(
+                            "[voxglue.train_v3] keeping live end-of-Stage-1 weights in memory for Stage-2 polish",
+                            flush=True,
+                        )
+                    if cfg.training.stage2_reset_optimizer:
+                        optimizer.state.clear()
+                        print(
+                            "[voxglue.train_v3] cleared AdamW optimizer state for Stage-2 calibration",
+                            flush=True,
+                        )
+                if cfg.training.stage2_lr is not None:
+                    s2_lr_init = float(cfg.training.stage2_lr)
+                    s2_eta_min = s2_lr_init * 0.25
+                else:
+                    s2_lr_init = cfg.training.lr * float(cfg.training.stage2_lr_scale)
+                    s2_eta_min = s2_lr_init * 0.15
                 for pg in optimizer.param_groups:
                     pg["lr"] = s2_lr_init * float(pg.get("lr_mult", 1.0))
                 scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-                    optimizer, T_max=max(1, total_stage2), eta_min=s2_lr_init * 0.15
+                    optimizer, T_max=max(1, total_stage2), eta_min=s2_eta_min
                 )
+                if epoch > total_stage1 + 1:
+                    for _ in range(epoch - (total_stage1 + 1)):
+                        scheduler.step()
                 stage2_lr_reset = True
                 print(
                     f"[voxglue.train_v3] === Entering Stage 2B (true_stem polish, "
                     f"replay={cfg.training.stage2_replay_ratio:.2f}, "
-                    f"lr={s2_lr_init:.2e} -> {s2_lr_init * 0.15:.2e}) ===",
+                    f"lr={s2_lr_init:.2e} -> {s2_eta_min:.2e}, "
+                    f"reset_opt={cfg.training.stage2_reset_optimizer}) ===",
                     flush=True,
                 )
 
@@ -1070,6 +1092,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--moe-tau-end", type=float, default=None)
     parser.add_argument("--stage2-repeats", type=int, default=None)
     parser.add_argument("--stage2-replay-ratio", type=float, default=None)
+    parser.add_argument("--stage2-lr", type=float, default=None)
+    parser.add_argument("--stage2-reset-optimizer", action="store_true")
     parser.add_argument("--ema-decay", type=float, default=None)
     parser.add_argument("--max-draws-per-epoch", type=int, default=2400)
     parser.add_argument("--compile", action="store_true")

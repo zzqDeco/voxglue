@@ -689,6 +689,47 @@ def deploy_experiment(
                         return False
                     logger(f"[deploy] restored checkpoint {stage.name}/{fname} onto VM")
 
+        for stage in spec.stages:
+            if not stage.init_weights_candidates:
+                continue
+            cand_list = list(stage.init_weights_candidates)
+            check_snip = (
+                "from pathlib import Path\n"
+                f"cands = {cand_list!r}\n"
+                "found = next((c for c in cands if Path(c).is_file()), '')\n"
+                "print(f'INIT_CAND_FOUND={found}', flush=True)\n"
+            )
+            r_chk = subprocess.run(
+                [colab_bin, "exec", "--timeout", "60", "-s", session],
+                input=check_snip,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            out_chk = (r_chk.stdout or "") + "\n" + (r_chk.stderr or "")
+            if any(ln.startswith("INIT_CAND_FOUND=/") for ln in out_chk.splitlines()):
+                continue
+            for cand in cand_list:
+                m_src = re.match(r"^/content/(?:work_|local_runs/)([^/]+)/([^/]+\.pt)$", cand)
+                if not m_src:
+                    continue
+                src_stage, fname = m_src.group(1), m_src.group(2)
+                local_init = ckpt_root / src_stage / fname
+                if local_init.is_file() and local_init.stat().st_size > 10_000_000:
+                    if not colab_upload_chunked(
+                        colab_bin,
+                        session,
+                        local_init,
+                        cand.lstrip("/"),
+                        remote_repo_dir=remote_repo_dir,
+                        use_remote_agent=True,
+                        logger=logger,
+                    ):
+                        logger(f"[deploy] failed staging init checkpoint {src_stage}/{fname} -> {cand}")
+                        return False
+                    logger(f"[deploy] staged init checkpoint {src_stage}/{fname} -> {cand}")
+                    break
+
     if not shards_ready:
         if drive_shards_folder_id and drive_val_file_id:
             if not _stage_corpus_via_gdrive(
@@ -859,6 +900,76 @@ def _run_probe_cycle(
     return saw_all_done, need_launch, session_gone, rc
 
 
+def _is_local_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def retire_local_pid_tree(pid: int | None, logger: Callable[[str], None] = print) -> None:
+    """Gracefully retires a local upstream watcher process and its children before taking over."""
+    if pid is None or pid <= 0:
+        return
+    if not _is_local_pid_alive(pid):
+        logger(f"[handoff] upstream watcher pid={pid} already exited.")
+        return
+    logger(f"[handoff] retiring completed upstream watcher pid={pid} and children...")
+    subprocess.run(["pkill", "-TERM", "-P", str(pid)], capture_output=True, check=False)
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+    for _ in range(10):
+        if not _is_local_pid_alive(pid):
+            logger(f"[handoff] upstream watcher pid={pid} exited cleanly.")
+            return
+        time.sleep(0.5)
+    subprocess.run(["pkill", "-KILL", "-P", str(pid)], capture_output=True, check=False)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+    logger(f"[handoff] forced termination of upstream watcher pid={pid}.")
+
+
+def wait_for_local_files(
+    wait_files: list[Path],
+    *,
+    poll_sec: float = 30.0,
+    upstream_pid: int | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    pid_alive_fn: Callable[[int], bool] = _is_local_pid_alive,
+    logger: Callable[[str], None] = print,
+) -> bool:
+    """Passively waits for all `wait_files` to exist (> 16 bytes) locally with zero Colab calls."""
+    poll = 0
+    while True:
+        poll += 1
+        missing = [p for p in wait_files if not (p.is_file() and p.stat().st_size > 16)]
+        if not missing:
+            logger(f"[queue] upstream wait satisfied ({len(wait_files)} files ready)!")
+            return True
+        if poll == 1 or poll % 20 == 0:
+            up_str = (
+                f"upstream_pid={upstream_pid} alive={pid_alive_fn(upstream_pid)}"
+                if upstream_pid is not None
+                else "upstream_pid=none"
+            )
+            logger(
+                f"[queue] passive wait poll={poll} (zero colab calls); {up_str} "
+                f"waiting_for={[p.name for p in missing]}"
+            )
+        sleep_fn(poll_sec)
+
+
 def watch_experiment(
     colab_bin: str,
     session: str,
@@ -874,6 +985,7 @@ def watch_experiment(
     interval_sec: int = 25,
     drive_shards_folder_id: str | None = None,
     drive_val_file_id: str | None = None,
+    exit_on_complete: bool = False,
 ) -> int:
     """Runs the hardened keepalive, auto-deploy, and local artifact mirror loop."""
     eff_log_path = log_path if log_path is not None else (mirror_dir / "colab_keepalive.log")
@@ -947,6 +1059,14 @@ def watch_experiment(
                 )
             except Exception as exc:
                 logger(f"[mirror] non-fatal mirror error: {exc}")
+            if (
+                exit_on_complete
+                and all_done_latched
+                and (mirror_dir / "eval" / f"{spec.report_prefix}.json").is_file()
+                and (mirror_dir / "eval" / f"{spec.report_prefix}.md").is_file()
+            ):
+                logger(f"[watch] VOXGLUE_EXPERIMENT_COMPLETE ({spec.experiment_id}); exiting cleanly.")
+                return 0
             time.sleep(3)
         else:
             consecutive_errors += 1
@@ -1023,6 +1143,47 @@ def _cmd_watch(args: argparse.Namespace) -> int:
         interval_sec=int(args.interval_sec),
         drive_shards_folder_id=args.drive_shards_folder_id,
         drive_val_file_id=args.drive_val_file_id,
+        exit_on_complete=bool(args.exit_on_complete),
+    )
+
+
+def _cmd_queue_and_watch(args: argparse.Namespace) -> int:
+    colab_bin = resolve_colab_bin(args.colab_bin)
+    spec_path = Path(args.spec)
+    spec = ExperimentSpec.from_yaml(spec_path)
+    mirror_dir = Path(args.mirror_dir)
+    eff_log_path = Path(args.log_path) if args.log_path else (mirror_dir / f"colab_{spec.experiment_id}_queue.log")
+    logger = _make_logger(eff_log_path)
+    wait_files = [Path(p) for p in args.wait_for_file]
+    logger(
+        f"[queue] started passive queue-and-watch for session='{args.session}' "
+        f"experiment='{spec.experiment_id}' wait_files={[str(p) for p in wait_files]}"
+    )
+    wait_for_local_files(
+        wait_files,
+        poll_sec=float(args.poll_local_sec),
+        upstream_pid=args.upstream_pid,
+        logger=logger,
+    )
+    if float(args.post_ready_grace_sec) > 0:
+        logger(f"[handoff] waiting {float(args.post_ready_grace_sec):.0f}s post-ready grace window...")
+        time.sleep(float(args.post_ready_grace_sec))
+    retire_local_pid_tree(args.retire_local_pid, logger=logger)
+    return watch_experiment(
+        colab_bin,
+        args.session,
+        spec,
+        spec_path,
+        Path(args.repo_dir),
+        mirror_dir,
+        log_path=eff_log_path,
+        remote_repo_dir=args.remote_repo_dir,
+        sync_code_on_start=True,
+        ticks=int(args.ticks),
+        interval_sec=int(args.interval_sec),
+        drive_shards_folder_id=args.drive_shards_folder_id,
+        drive_val_file_id=args.drive_val_file_id,
+        exit_on_complete=bool(args.exit_on_complete),
     )
 
 
@@ -1072,7 +1233,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_watch.add_argument("--drive-shards-folder-id", type=str, default=None)
     p_watch.add_argument("--drive-val-file-id", type=str, default=None)
     p_watch.add_argument("--colab-bin", type=str, default=None)
+    p_watch.add_argument("--exit-on-complete", action="store_true")
     p_watch.set_defaults(func=_cmd_watch)
+
+    p_queue = sub.add_parser(
+        "queue-and-watch",
+        help="Passively wait for local upstream benchmark artifacts, then deploy and watch experiment",
+    )
+    p_queue.add_argument("--session", type=str, default="voxglue")
+    p_queue.add_argument("--spec", type=str, required=True)
+    p_queue.add_argument("--mirror-dir", type=str, required=True)
+    p_queue.add_argument("--repo-dir", type=str, default=default_repo)
+    p_queue.add_argument("--log-path", type=str, default=None)
+    p_queue.add_argument("--remote-repo-dir", type=str, default=DEFAULT_REMOTE_REPO_DIR)
+    p_queue.add_argument("--wait-for-file", action="append", required=True)
+    p_queue.add_argument("--poll-local-sec", type=float, default=30.0)
+    p_queue.add_argument("--upstream-pid", type=int, default=None)
+    p_queue.add_argument("--retire-local-pid", type=int, default=None)
+    p_queue.add_argument("--post-ready-grace-sec", type=float, default=15.0)
+    p_queue.add_argument("--ticks", type=int, default=24)
+    p_queue.add_argument("--interval-sec", type=int, default=25)
+    p_queue.add_argument("--drive-shards-folder-id", type=str, default=None)
+    p_queue.add_argument("--drive-val-file-id", type=str, default=None)
+    p_queue.add_argument("--colab-bin", type=str, default=None)
+    p_queue.add_argument("--exit-on-complete", action="store_true")
+    p_queue.set_defaults(func=_cmd_queue_and_watch)
 
     return parser
 

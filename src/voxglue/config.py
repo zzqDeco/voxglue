@@ -180,6 +180,8 @@ class TrainingConfig:
     stage2_repeats_per_epoch: int = 1  # v4.2 P4: repeats of pure commercial true_stem windows per Stage-2 epoch
     stage2_replay_ratio: float = 0.0  # v4.3: Stage-1 replay mixture ratio inside Stage-2 polish
     stage2_lr_scale: float = 0.12  # v4.3: Stage-2 initial LR multiplier relative to training.lr
+    stage2_lr: float | None = None  # v5 ablation: explicit Stage-2 entry LR (overrides stage2_lr_scale)
+    stage2_reset_optimizer: bool = False  # v5 ablation: clear AdamW momentum/variance state on Stage-2 entry
     ema_decay: float = 0.0  # v4.3: FP32 EMA weight decay (e.g. 0.995; 0.0 disables)
     true_stem_ratio: float = 0.28  # v4.2 P4: Stage-1 commercial true_stem sampling ratio
     studio_fx_ratio: float = 0.22  # v4.2 P4: Stage-1 synthetic studio_fx sampling ratio

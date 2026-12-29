@@ -15,7 +15,7 @@ import shutil
 import subprocess
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -26,10 +26,12 @@ DEFAULT_EVAL_SEED = 20261224
 
 @dataclass(frozen=True)
 class BaselineRef:
-    """Reference Issue #8 loss numbers for a historical model baseline."""
+    """Reference Issue #8 loss numbers for a historical or sibling model baseline."""
 
     name: str
-    losses: dict[str, float]
+    losses: dict[str, float] = field(default_factory=dict)
+    from_runs: dict[str, str] = field(default_factory=dict)
+    metric: str = "best"
 
 
 @dataclass(frozen=True)
@@ -48,6 +50,8 @@ class StageSpec:
     init_weights_candidates: tuple[str, ...] = ()
     stage2_repeats: int | None = None
     stage2_replay_ratio: float | None = None
+    stage2_lr: float | None = None
+    stage2_reset_optimizer: bool = False
 
 
 @dataclass(frozen=True)
@@ -108,17 +112,21 @@ class ExperimentSpec:
             epochs = int(item.get("epochs", 0))
             stage2_epochs = int(item.get("stage2_epochs", 0))
             max_draws = int(item.get("max_draws_per_epoch", 20350))
-            if epochs < 1:
-                raise ValueError(f"Stage '{s_name}' must have epochs >= 1, got {epochs}")
-            if stage2_epochs < 0:
-                raise ValueError(f"Stage '{s_name}' must have stage2_epochs >= 0, got {stage2_epochs}")
-            if max_draws < 1:
-                raise ValueError(f"Stage '{s_name}' must have max_draws_per_epoch >= 1, got {max_draws}")
-
             raw_cands = item.get("init_weights_candidates") or ()
             if not isinstance(raw_cands, (list, tuple)):
                 raise ValueError(f"Stage '{s_name}' init_weights_candidates must be a list")
             init_cands = tuple(str(c) for c in raw_cands if str(c).strip())
+
+            if epochs < 0:
+                raise ValueError(f"Stage '{s_name}' must have epochs >= 0, got {epochs}")
+            if epochs < 1 and (stage2_epochs < 1 or not init_cands):
+                raise ValueError(
+                    f"Stage '{s_name}' must have epochs >= 1 (or stage2_epochs >= 1 with init_weights_candidates), got {epochs}"
+                )
+            if stage2_epochs < 0:
+                raise ValueError(f"Stage '{s_name}' must have stage2_epochs >= 0, got {stage2_epochs}")
+            if max_draws < 1:
+                raise ValueError(f"Stage '{s_name}' must have max_draws_per_epoch >= 1, got {max_draws}")
 
             stages.append(
                 StageSpec(
@@ -144,6 +152,10 @@ class ExperimentSpec:
                         if item.get("stage2_replay_ratio") is not None
                         else None
                     ),
+                    stage2_lr=(
+                        float(item["stage2_lr"]) if item.get("stage2_lr") is not None else None
+                    ),
+                    stage2_reset_optimizer=bool(item.get("stage2_reset_optimizer", False)),
                 )
             )
 
@@ -155,13 +167,24 @@ class ExperimentSpec:
             if not isinstance(b_item, dict):
                 raise ValueError(f"Baseline #{b_idx} must be a mapping in {spec_path}")
             b_name = str(b_item.get("name", "")).strip()
-            b_losses = b_item.get("losses")
-            if not b_name or not isinstance(b_losses, dict) or not b_losses:
-                raise ValueError(f"Baseline #{b_idx} requires non-empty 'name' and 'losses' mapping")
+            b_losses = b_item.get("losses") or {}
+            b_from_runs = b_item.get("from_runs") or {}
+            b_metric = str(b_item.get("metric", "best")).strip() or "best"
+            if (
+                not b_name
+                or not isinstance(b_losses, dict)
+                or not isinstance(b_from_runs, dict)
+                or (not b_losses and not b_from_runs)
+            ):
+                raise ValueError(
+                    f"Baseline #{b_idx} requires non-empty 'name' and at least one of 'losses' or 'from_runs'"
+                )
             baselines.append(
                 BaselineRef(
                     name=b_name,
                     losses={str(k): float(v) for k, v in b_losses.items()},
+                    from_runs={str(k): str(v) for k, v in b_from_runs.items()},
+                    metric=b_metric,
                 )
             )
 
@@ -294,6 +317,10 @@ def build_train_v3_command(
         cmd.extend(["--stage2-repeats", str(stage.stage2_repeats)])
     if stage.stage2_replay_ratio is not None:
         cmd.extend(["--stage2-replay-ratio", str(stage.stage2_replay_ratio)])
+    if stage.stage2_lr is not None:
+        cmd.extend(["--stage2-lr", str(stage.stage2_lr)])
+    if stage.stage2_reset_optimizer:
+        cmd.append("--stage2-reset-optimizer")
     init_path = resolve_init_weights(stage.init_weights_candidates)
     if init_path is not None:
         cmd.extend(["--init-weights", str(init_path)])
@@ -342,7 +369,8 @@ def summarize_training_history(history: list[dict[str, Any]]) -> dict[str, Any]:
         if best_val is None or v_loss < best_val:
             best_val = v_loss
             best_ep = ep
-        in_stage2 = bool(entry.get("in_stage2", False)) or str(entry.get("stage", "")).upper() == "S2"
+        st_norm = str(entry.get("stage", "")).strip().lower()
+        in_stage2 = bool(entry.get("in_stage2", False)) or st_norm == "s2" or st_norm.startswith("stage2")
         if not in_stage2 and (best_s1_val is None or v_loss < best_s1_val):
             best_s1_val = v_loss
             best_s1_ep = ep
@@ -360,6 +388,73 @@ def summarize_training_history(history: list[dict[str, Any]]) -> dict[str, Any]:
 
 def _slugify_key(name: str) -> str:
     return "".join(ch if ch.isalnum() else "_" for ch in name).strip("_").lower()
+
+
+def resolve_dynamic_baselines(
+    baselines: tuple[BaselineRef, ...],
+    paths: RuntimePaths,
+    current_histories: dict[str, dict[str, Any]] | None = None,
+) -> tuple[BaselineRef, ...]:
+    """Populates `BaselineRef.losses` from sibling run benchmark/history files when `from_runs` is set."""
+    search_roots = [paths.runs_dir]
+    if paths.drive_runs_dir is not None:
+        search_roots.append(paths.drive_runs_dir)
+    cur_hist = current_histories or {}
+
+    resolved: list[BaselineRef] = []
+    for b in baselines:
+        if not b.from_runs:
+            resolved.append(b)
+            continue
+        merged = dict(b.losses)
+        for profile, run_name in b.from_runs.items():
+            found_val: float | None = None
+            if b.metric == "stage1_best":
+                h_cur = cur_hist.get(run_name)
+                if isinstance(h_cur, dict):
+                    cand = h_cur.get("best_s1_val_loss")
+                    if cand is None:
+                        cand = h_cur.get("ep0_val_loss")
+                    if cand is not None:
+                        found_val = float(cand)
+            if found_val is None:
+                for root in search_roots:
+                    run_dir = root / run_name
+                    if b.metric == "stage1_best":
+                        hp = run_dir / "history.json"
+                        if hp.is_file():
+                            try:
+                                summ = summarize_training_history(json.loads(hp.read_text(encoding="utf-8")))
+                                cand = summ.get("best_s1_val_loss")
+                                if cand is None:
+                                    cand = summ.get("ep0_val_loss")
+                                if cand is not None:
+                                    found_val = float(cand)
+                                    break
+                            except Exception:
+                                pass
+                    else:
+                        bp = run_dir / "benchmark_issue8.json"
+                        if bp.is_file():
+                            try:
+                                data = json.loads(bp.read_text(encoding="utf-8"))
+                                found_val = float(data["voxglue"]["loss"])
+                                break
+                            except Exception:
+                                pass
+                        hp = run_dir / "history.json"
+                        if hp.is_file():
+                            try:
+                                summ = summarize_training_history(json.loads(hp.read_text(encoding="utf-8")))
+                                if summ.get("best_val_loss") is not None:
+                                    found_val = float(summ["best_val_loss"])
+                                    break
+                            except Exception:
+                                pass
+            if found_val is not None:
+                merged[profile] = found_val
+        resolved.append(replace(b, losses=merged))
+    return tuple(resolved)
 
 
 def build_comparison_table(
@@ -534,7 +629,9 @@ def run_experiment(
             format_benchmark_markdown(rep), encoding="utf-8"
         )
 
-    comparisons, summary_md = build_comparison_table(spec, stage_report_map)
+    resolved_baselines = resolve_dynamic_baselines(spec.baselines, paths, history_summaries)
+    eval_spec = replace(spec, baselines=resolved_baselines)
+    comparisons, summary_md = build_comparison_table(eval_spec, stage_report_map)
     combined_md = summary_md + "\n" + format_benchmark_markdown(reports) if reports else summary_md
 
     payload: dict[str, Any] = {
