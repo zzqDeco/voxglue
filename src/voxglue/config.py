@@ -106,21 +106,24 @@ class BandsConfig:
 
 @dataclass
 class ModelConfig:
-    arch: str = "v1"  # "v1" | "v3_moe" | "v4_moe"
+    arch: str = "v1"  # "v1" | "v3_moe" | "v4_moe" | "v5_factored_moe"
     d_model: int = 160
     n_heads: int = 4
     n_blocks: int = 4
     ffn_mult: int = 2
     num_experts: int = 1
+    num_space_experts: int = 4  # v5: orthogonal spatial/reverb specialist count
     conv2d_channels: int = 32
     dropout: float = 0.1
     rider_max_db: float = 6.0
+    phrase_rider_max_db: float = 0.0  # v5: slow 2.5 Hz non-zero-mean phrase offset inside rider_db
     vocal_eq_max_db: float = 8.0
     bgm_mid_cut_max_db: float = 4.5
-    vocal_gain_max_db: float = 12.0  # 12.0 for v1..v4; 6.5 residual aesthetic trim for v4.1
-    num_global_params: int = 10
-    infer_moe_tau: float = 0.0  # 0.0 = legacy hard Top-1; >0 (e.g. 0.12) = soft convex routing
-    console_version: int = 1  # 1 = legacy v1..v3 console; 4 = v4 console (zero glue offset + de-esser + Abbey Road reverb + 75% OLA)
+    vocal_gain_max_db: float = 12.0  # 12.0 for v1..v4; 6.5 residual aesthetic trim for v4.1+
+    num_global_params: int = 10  # 10 for Console v1..v4.3; 13 for Console v5 (+exciter, transient, deess)
+    infer_moe_tau: float = 0.0  # 0.0 = legacy hard Top-1; >0 (e.g. 0.12/0.15) = soft convex routing
+    time_varying_router: bool = False  # v5: 2.5 Hz phrase-rate time-varying soft routing for Dyn MoE
+    console_version: int = 1  # 1 = legacy; 4 = v4 console; 5 = v5 nonlinear console (exciter + transient + neural deess)
     expert_dynamics_skip: bool = False  # v4.1: LayerNorm-free dynamics skip + STE zero-deadzone BGM carver
     global_masking_skip: bool = False  # v4.2 P0: LayerNorm-free arrangement/masking context into global_head & router
     voiced_gated_rider: bool = False  # v4.2 P2b: smooth voicing-gated voiced-zero-mean rider_db
@@ -184,6 +187,10 @@ class TrainingConfig:
     moe_tau_end: float = 0.10
     moe_balance_weight: float = 0.03
     moe_min_resp: float = 0.03
+    moe_tv_weight: float = 0.0  # v5: phrase-rate time-varying router smoothness regularizer
+    moe_entropy_weight: float = 0.0  # v5: normalized per-frame routing entropy sharpness regularizer
+    moe_ortho_weight: float = 0.0  # v5: cross-covariance orthogonality regularizer (Dyn ⊥ Space)
+    new_params_lr_mult: float = 1.0  # v5: differential LR multiplier for newly added v5 router/head params
     ref_dropout_prob: float = 0.5
     min_ref_separation_sec: float = 20.0
     min_vocal_rms_dbfs: float = -42.0
@@ -253,6 +260,10 @@ class VoxGlueConfig:
             "consoleV43": self.model.console_v43,
             "useRefStream": self.audio.use_ref_stream,
             "numExperts": self.model.num_experts,
+            "numSpaceExperts": self.model.num_space_experts,
+            "numGlobalParams": self.model.num_global_params,
+            "phraseRiderMaxDb": self.model.phrase_rider_max_db,
+            "timeVaryingRouter": self.model.time_varying_router,
             "vocalProfile": self.training.vocal_profile,
             "sampleRateHz": self.audio.sample_rate_hz,
             "nFft": self.audio.n_fft,
@@ -285,7 +296,16 @@ class VoxGlueConfig:
                     {"name": "reverb_send", "range": [0.0, 0.50]},
                     {"name": "reverb_rt60_s", "range": [0.4, 2.4]},
                     {"name": "reverb_damp_ratio", "range": [0.2, 0.9]},
-                ],
+                ]
+                + (
+                    [
+                        {"name": "exciter_drive", "range": [0.0, 0.55]},
+                        {"name": "transient_punch", "range": [-0.45, 0.65]},
+                        {"name": "deess_strength", "range": [0.15, 1.35]},
+                    ]
+                    if self.model.num_global_params >= 13
+                    else []
+                ),
             },
         }
         p = Path(path)

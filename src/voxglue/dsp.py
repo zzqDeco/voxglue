@@ -115,14 +115,19 @@ class DiffVoxConsole(nn.Module):
         self.console_v43 = bool(self.cfg.model.console_v43)
 
         self.register_buffer("window", torch.hann_window(n_fft), persistent=False)
-        # Non-persistent 31-tap Blackman-windowed sinc 5.2 kHz low-pass FIR for v4.3 De-Esser
+        # Non-persistent 31-tap Blackman-windowed sinc 5.2 kHz low-pass FIR for v4.3/v5 De-Esser
         t_lp = torch.arange(-15, 16, dtype=torch.float32)
+        blackman31 = torch.blackman_window(31, periodic=False, dtype=torch.float32)
         fc_lp = 5200.0 / float(sr)
-        lp31 = 2.0 * fc_lp * torch.sinc(2.0 * fc_lp * t_lp) * torch.blackman_window(
-            31, periodic=False, dtype=torch.float32
-        )
+        lp31 = 2.0 * fc_lp * torch.sinc(2.0 * fc_lp * t_lp) * blackman31
         lp31 = lp31 / lp31.sum().clamp_min(EPS)
         self.register_buffer("deess_lp31", lp31.view(1, 1, 31), persistent=False)
+
+        # Non-persistent 31-tap Blackman-windowed sinc 2.8 kHz low-pass FIR for v5 Harmonic Air Exciter
+        fc_ex = 2800.0 / float(sr)
+        ex_lp31 = 2.0 * fc_ex * torch.sinc(2.0 * fc_ex * t_lp) * blackman31
+        ex_lp31 = ex_lp31 / ex_lp31.sum().clamp_min(EPS)
+        self.register_buffer("exciter_lp31", ex_lp31.view(1, 1, 31), persistent=False)
         v_real, v_imag = build_min_phase_bases(sr, n_fft, self.cfg.bands.vocal_eq_centers_hz)
         b_real, b_imag = build_min_phase_bases(sr, n_fft, self.cfg.bands.bgm_mid_cut_centers_hz)
         self.register_buffer("vocal_eq_real_basis", v_real, persistent=False)
@@ -232,15 +237,21 @@ class DiffVoxConsole(nn.Module):
             length=n_samples,
         )
 
-    def _apply_deesser(self, mono: torch.Tensor) -> torch.Tensor:
-        """Relative-threshold split-band differentiable De-Esser (Issue #6.2 / v4.3 Blackman-sinc).
+    def _apply_deesser(
+        self,
+        mono: torch.Tensor,
+        deess_strength: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Relative-threshold split-band differentiable De-Esser (v4 / v4.3 / v5 neural-steered).
 
-        In v4.3 (`console_v43=True`), uses a 31-tap Blackman-windowed sinc 5.2 kHz crossover
-        plus scale-invariant relative gate (`bd_p90 - 26 dB`) for clean vowel bypass and exact
-        `±30 dB` level invariance.
+        In v4.3+ (`console_v43=True` or `console_version >= 5`), uses a 31-tap Blackman-windowed
+        sinc 5.2 kHz crossover plus scale-invariant relative gate (`bd_p90 - 26 dB`) for clean
+        vowel bypass and exact `±30 dB` level invariance. In v5, `deess_strength` scales dynamic
+        sensitivity in `[0.15, 1.35]` (clamped to `[0, 8.0] dB`).
         """
         bsz, n_samples = mono.shape
-        if self.console_v43:
+        use_v43 = bool(self.console_v43 or self.console_version >= 5)
+        if use_v43:
             k_lp = self.deess_lp31.to(device=mono.device, dtype=mono.dtype)
             x_body = F.conv1d(
                 F.pad(mono.unsqueeze(1), (15, 15), mode="reflect"), k_lp
@@ -265,13 +276,17 @@ class DiffVoxConsole(nn.Module):
 
         hi_db = 20.0 * torch.log10(env_hi)
         bd_db = 20.0 * torch.log10(env_bd)
-        if self.console_v43:
+        if use_v43:
             bd_p90 = torch.quantile(bd_db.float(), 0.90, dim=-1, keepdim=True).to(dtype=bd_db.dtype)
             gate = torch.sigmoid((hi_db - (bd_p90 - 26.0)) / 2.5)
         else:
             gate = torch.sigmoid((hi_db - (-38.0)) / 2.5)
         excess = F.relu((hi_db - bd_db) - 1.5)
-        gr_deess_db = (0.65 * excess * gate).clamp(0.0, 6.5)
+        if deess_strength is not None:
+            strength = deess_strength.float().clamp(0.15, 1.35).unsqueeze(-1).to(dtype=excess.dtype)
+            gr_deess_db = (0.65 * strength * excess * gate).clamp(0.0, 8.0)
+        else:
+            gr_deess_db = (0.65 * excess * gate).clamp(0.0, 6.5)
         g_hi = F.interpolate(
             torch.pow(10.0, -gr_deess_db / 20.0).unsqueeze(1),
             size=n_samples,
@@ -279,6 +294,90 @@ class DiffVoxConsole(nn.Module):
             align_corners=True,
         ).squeeze(1)
         return x_body + x_hi * g_hi.to(dtype=mono.dtype)
+
+    def _apply_transient_shaper(
+        self,
+        mono: torch.Tensor,
+        transient_punch: torch.Tensor,
+    ) -> torch.Tensor:
+        """Scale-invariant differential-envelope Transient Designer (Console v5).
+
+        Boosts crisp consonant attacks (`transient_punch > 0`) or tames harsh close-mic plosives
+        (`transient_punch < 0`) strictly via the scale-invariant ratio `fast_rms(5ms) / slow_rms(55ms)`.
+        Reduces to exact `0.000 dB` identity when `transient_punch == 0`.
+        """
+        bsz, n_samples = mono.shape
+        hop = self.env_hop
+        t_env = (n_samples + hop - 1) // hop
+        pad_len = t_env * hop - n_samples
+        padded = F.pad(mono, (0, pad_len)) if pad_len > 0 else mono
+        rms = torch.sqrt(padded.view(bsz, t_env, hop).square().mean(dim=-1).clamp_min(EPS))
+
+        fast_env = self._causal_exp_smooth(
+            rms, torch.full((bsz,), 5.0, device=mono.device, dtype=torch.float32)
+        ).clamp_min(1e-6)
+        slow_env = self._causal_exp_smooth(
+            rms, torch.full((bsz,), 55.0, device=mono.device, dtype=torch.float32)
+        ).clamp_min(1e-6)
+
+        fast_db = 20.0 * torch.log10(fast_env.float())
+        slow_db = 20.0 * torch.log10(slow_env.float())
+        slow_p90 = torch.quantile(slow_db, 0.90, dim=-1, keepdim=True)
+        act_gate = torch.sigmoid((slow_db - (slow_p90 - 30.0)) / 3.0)
+        diff_db = (fast_db - slow_db).clamp(-6.0, 6.0) * act_gate
+
+        punch = transient_punch.float().clamp(-0.45, 0.65).unsqueeze(-1)
+        tr_gain_db = punch * 4.5 * torch.tanh(diff_db / 3.5)
+        tr_gain = F.interpolate(
+            torch.pow(10.0, tr_gain_db / 20.0).unsqueeze(1),
+            size=n_samples,
+            mode="linear",
+            align_corners=True,
+        ).squeeze(1)
+        return mono * tr_gain.to(dtype=mono.dtype)
+
+    def _apply_harmonic_exciter(
+        self,
+        mono: torch.Tensor,
+        exciter_drive: torch.Tensor,
+    ) -> torch.Tensor:
+        """Scale-invariant asymmetric tube/tape high-band Harmonic Air Exciter (Console v5).
+
+        Splits signal at 2.8 kHz via 31-tap Blackman-sinc FIR, normalizes high band by its
+        90th-percentile 10 ms RMS `s_ref` (ensuring exact `±30 dB` 1-homogeneity / level invariance),
+        synthesizes even (DC-free `u^2`) + odd (`tanh(1.6 u)`) upper harmonics, and high-passes the
+        residual again so zero sub-2.8 kHz intermodulation mud leaks into the vocal body.
+        """
+        bsz, n_samples = mono.shape
+        k_lp = self.exciter_lp31.to(device=mono.device, dtype=mono.dtype)
+        x_lo = F.conv1d(
+            F.pad(mono.unsqueeze(1), (15, 15), mode="reflect"), k_lp
+        ).squeeze(1)
+        x_hi = mono - x_lo
+
+        hop = self.env_hop
+        t_env = (n_samples + hop - 1) // hop
+        pad_len = t_env * hop - n_samples
+        hi_pad = F.pad(x_hi, (0, pad_len)) if pad_len > 0 else x_hi
+        mono_pad = F.pad(mono, (0, pad_len)) if pad_len > 0 else mono
+
+        rms_hi = torch.sqrt(hi_pad.view(bsz, t_env, hop).square().mean(dim=-1).clamp_min(EPS))
+        rms_full = torch.sqrt(mono_pad.view(bsz, t_env, hop).square().mean(dim=-1).clamp_min(EPS))
+        s_hi_q = torch.quantile(rms_hi.float(), 0.90, dim=-1, keepdim=True)
+        s_full_q = torch.quantile(rms_full.float(), 0.90, dim=-1, keepdim=True)
+        s_ref = torch.maximum(s_hi_q, 0.02 * s_full_q).clamp_min(1e-6)  # (B, 1)
+
+        u = (x_hi.float() / s_ref).clamp(-6.0, 6.0)
+        h_odd = torch.tanh(1.6 * u)
+        e_sq = torch.tanh(1.2 * u * u)
+        h_even = e_sq - e_sq.mean(dim=-1, keepdim=True)
+        h_mix = (0.65 * h_odd + 0.35 * h_even).to(dtype=mono.dtype)
+
+        h_clean = h_mix - F.conv1d(
+            F.pad(h_mix.unsqueeze(1), (15, 15), mode="reflect"), k_lp
+        ).squeeze(1)
+        drive = exciter_drive.float().clamp(0.0, 0.55).unsqueeze(-1)
+        return mono + (drive * s_ref * h_clean.float()).to(dtype=mono.dtype)
 
     def _causal_exp_smooth(self, x: torch.Tensor, tau_ms: torch.Tensor) -> torch.Tensor:
         """Applies per-batch differentiable causal exponential smoothing on `(B, T)` at 100 Hz."""
@@ -327,7 +426,7 @@ class DiffVoxConsole(nn.Module):
         ).clamp(0.0, 18.0)
 
         # Gentle automatic makeup keeping average loudness anchored around target
-        if self.console_v43:
+        if self.console_v43 or self.console_version >= 5:
             act_mask = (gr_db > 0.25).to(dtype=gr_db.dtype)
             act_den = act_mask.sum(dim=-1, keepdim=True)
             gr_act_mean = (gr_db * act_mask).sum(dim=-1, keepdim=True) / act_den.clamp_min(1.0)
@@ -463,7 +562,10 @@ class DiffVoxConsole(nn.Module):
             self.vocal_eq_imag_basis,
         )
         if self.console_version >= 4:
-            vocal_eq = self._apply_deesser(vocal_eq)
+            vocal_eq = self._apply_deesser(
+                vocal_eq,
+                deess_strength=params.get("deess_strength") if self.console_version >= 5 else None,
+            )
 
         # 2. 50 Hz vocal rider + soft-knee optical compressor
         rider_audio = F.interpolate(
@@ -477,6 +579,13 @@ class DiffVoxConsole(nn.Module):
             attack_ms=params["comp_attack_ms"],
             release_ms=params["comp_release_ms"],
         )
+
+        # 2b. Console v5 nonlinear physical modules (scale-invariant transient designer + harmonic air exciter)
+        if self.console_version >= 5:
+            if "transient_punch" in params:
+                vocal_comp = self._apply_transient_shaper(vocal_comp, params["transient_punch"])
+            if "exciter_drive" in params:
+                vocal_comp = self._apply_harmonic_exciter(vocal_comp, params["exciter_drive"])
 
         # 3. Early reflections + vocal-ducked damped reverb + vocal track gain
         vocal_wet = self._apply_space_and_duck(

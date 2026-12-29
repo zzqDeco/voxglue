@@ -124,6 +124,8 @@ def run_v3_training(args: argparse.Namespace) -> None:
         cfg.training.batch_size = args.batch_size
     if args.lr is not None:
         cfg.training.lr = float(args.lr)
+    if getattr(args, "new_params_lr_mult", None) is not None:
+        cfg.training.new_params_lr_mult = float(args.new_params_lr_mult)
     if args.moe_tau_start is not None:
         cfg.training.moe_tau_start = float(args.moe_tau_start)
     if args.moe_tau_end is not None:
@@ -275,17 +277,66 @@ def run_v3_training(args: argparse.Namespace) -> None:
     total_stage2 = cfg.training.stage2_true_stem_epochs if len(stage2_ds) >= cfg.training.batch_size else 0
     total_epochs = total_stage1 + total_stage2
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.training.lr, weight_decay=cfg.training.weight_decay)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=max(1, total_stage1), eta_min=cfg.training.lr * 0.15
-    )
+    new_lr_mult = float(cfg.training.new_params_lr_mult)
+    if new_lr_mult > 1.0 and cfg.model.arch == "v5_factored_moe":
+        new_markers = (
+            "dyn_router_",
+            "space_router.",
+            ".phrase_rider_head.",
+            ".global_dyn_head.2.",
+            ".space_head.2.",
+        )
+        base_params: list[torch.nn.Parameter] = []
+        new_params: list[torch.nn.Parameter] = []
+        for pname, p in model.named_parameters():
+            if not p.requires_grad:
+                continue
+            if any(mk in pname for mk in new_markers):
+                new_params.append(p)
+            else:
+                base_params.append(p)
+        param_groups = [
+            {"params": base_params, "lr": cfg.training.lr, "lr_mult": 1.0},
+            {"params": new_params, "lr": cfg.training.lr * new_lr_mult, "lr_mult": new_lr_mult},
+        ]
+        optimizer = torch.optim.AdamW(param_groups, weight_decay=cfg.training.weight_decay)
+        print(
+            f"[voxglue.train_v3] differential LR enabled: base={cfg.training.lr:.2e} ({len(base_params)} tensors), "
+            f"new_v5={cfg.training.lr * new_lr_mult:.2e} ({len(new_params)} tensors)",
+            flush=True,
+        )
+    else:
+        optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.training.lr, weight_decay=cfg.training.weight_decay)
+    if total_stage1 > 3:
+        warmup_ep = 2
+        scheduler: torch.optim.lr_scheduler.LRScheduler = torch.optim.lr_scheduler.SequentialLR(
+            optimizer,
+            schedulers=[
+                torch.optim.lr_scheduler.LinearLR(
+                    optimizer, start_factor=0.20, end_factor=1.0, total_iters=warmup_ep
+                ),
+                torch.optim.lr_scheduler.CosineAnnealingLR(
+                    optimizer,
+                    T_max=max(1, total_stage1 - warmup_ep),
+                    eta_min=cfg.training.lr * 0.12,
+                ),
+            ],
+            milestones=[warmup_ep],
+        )
+    else:
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=max(1, total_stage1), eta_min=cfg.training.lr * 0.15
+        )
 
     start_epoch = 1
     best_val_loss = math.inf
+    best_s1_val_loss = math.inf
+    ep0_init_val_loss: float | None = None
     history: list[dict[str, Any]] = []
     val_anchors: dict[str, dict[str, float]] | None = None
     ema_decay = float(cfg.training.ema_decay)
     ema_state: dict[str, torch.Tensor] | None = None
+    ema_steps = 0
 
     def _init_ema_from_model() -> dict[str, torch.Tensor]:
         raw_m = getattr(model, "_orig_mod", model)
@@ -296,6 +347,7 @@ def run_v3_training(args: argparse.Namespace) -> None:
 
     local_latest = work_dir / "latest.pt"
     local_best = work_dir / "best.pt"
+    local_best_s1 = work_dir / "best_stage1.pt"
     drive_latest = save_dir / "latest.pt"
     if args.resume:
         for cand in (local_latest, drive_latest):
@@ -305,6 +357,8 @@ def run_v3_training(args: argparse.Namespace) -> None:
                 optimizer.load_state_dict(ckpt["optimizer_state_dict"])
                 start_epoch = int(ckpt.get("epoch", 0)) + 1
                 best_val_loss = float(ckpt.get("best_val_loss", math.inf))
+                best_s1_val_loss = float(ckpt.get("best_s1_val_loss", math.inf))
+                ep0_init_val_loss = ckpt.get("ep0_init_val_loss")
                 history = list(ckpt.get("history", []))
                 if isinstance(ckpt.get("val_anchors"), dict):
                     val_anchors = ckpt["val_anchors"]
@@ -313,12 +367,15 @@ def run_v3_training(args: argparse.Namespace) -> None:
                         k: v.to(device=device, dtype=torch.float32 if v.is_floating_point() else v.dtype).clone()
                         for k, v in ckpt["ema_state_dict"].items()
                     }
+                    ema_steps = int(ckpt.get("ema_steps", max(0, start_epoch - 1) * 400))
                 for _ in range(min(total_stage1, max(0, start_epoch - 1))):
                     scheduler.step()
                 print(f"[voxglue.train_v3] resumed from {cand} at epoch {start_epoch - 1}", flush=True)
                 break
         if not local_best.is_file() and (save_dir / "best.pt").is_file():
             _atomic_copy(save_dir / "best.pt", local_best)
+        if not local_best_s1.is_file() and (save_dir / "best_stage1.pt").is_file():
+            _atomic_copy(save_dir / "best_stage1.pt", local_best_s1)
 
     warm_initialized = False
     if start_epoch == 1 and args.init_weights:
@@ -326,12 +383,26 @@ def run_v3_training(args: argparse.Namespace) -> None:
         if not iw_path.is_file():
             raise SystemExit(f"--init-weights file not found: {iw_path}")
         iw_ckpt = torch.load(iw_path, map_location=device, weights_only=False)
-        getattr(model, "_orig_mod", model).load_state_dict(iw_ckpt["model_state_dict"], strict=True)
+        iw_state = iw_ckpt["model_state_dict"]
+        raw_target = getattr(model, "_orig_mod", model)
+        if cfg.model.arch == "v5_factored_moe" and "experts.0.tcn1.dw.weight" in iw_state:
+            from voxglue.model_v5 import load_v4_into_v5
+
+            copied = load_v4_into_v5(raw_target, iw_state)
+            ema_steps = 0
+            print(
+                f"[voxglue.train_v3] warm-transferred v4 -> v5 from {iw_path} ({copied}, "
+                f"base_lr={cfg.training.lr:.2e}, new_lr_mult={cfg.training.new_params_lr_mult:.1f}x)",
+                flush=True,
+            )
+        else:
+            raw_target.load_state_dict(iw_state, strict=True)
+            ema_steps = 10_000
+            print(
+                f"[voxglue.train_v3] initialized weights from {iw_path} (fresh optimizer & cosine LR={cfg.training.lr:.2e})",
+                flush=True,
+            )
         warm_initialized = True
-        print(
-            f"[voxglue.train_v3] initialized weights from {iw_path} (fresh optimizer & cosine LR={cfg.training.lr:.2e})",
-            flush=True,
-        )
 
     if ema_decay > 0.0 and ema_state is None:
         ema_state = _init_ema_from_model()
@@ -370,6 +441,9 @@ def run_v3_training(args: argparse.Namespace) -> None:
         model.eval()
         val_totals: dict[str, float] = {}
         val_pi_acc = [0.0] * cfg.model.num_experts
+        val_space_pi_acc = [0.0] * cfg.model.num_space_experts
+        val_dyn_tv_acc = 0.0
+        has_factored = hasattr(raw_m, "forward_routed")
         val_items = 0
         prev_pay: tuple[str, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         with torch.random.fork_rng(devices=rng_devices), torch.no_grad():
@@ -404,22 +478,37 @@ def run_v3_training(args: argparse.Namespace) -> None:
                 else:
                     vocal_in = vocal_dry
                 features = extractor.extract(vocal_in, bgm_st)
-                router_logits, pi, r_all, e_all, c_all, g_all = raw_m._forward_core(features)
-                if cfg.model.infer_moe_tau > 0.0:
-                    w_inf = torch.softmax(
-                        router_logits / float(cfg.model.infer_moe_tau), dim=-1
-                    ).to(dtype=r_all.dtype)
-                    r_db = (r_all * w_inf.unsqueeze(-1).unsqueeze(-1)).sum(dim=1)
-                    e_db = (e_all * w_inf.unsqueeze(-1).unsqueeze(-1)).sum(dim=1)
-                    c_db = (c_all * w_inf.unsqueeze(-1).unsqueeze(-1)).sum(dim=1)
-                    g_p = (g_all * w_inf.unsqueeze(-1)).sum(dim=1)
+                if has_factored:
+                    r_db, e_db, c_db, g_p, r_aux = raw_m.forward_routed(
+                        features, tau=cfg.model.infer_moe_tau
+                    )
+                    pi = r_aux["pi_dyn_bar"]
+                    space_pi = r_aux["pi_space"]
+                    pi_eq = r_aux["pi_dyn_eq"]
+                    dyn_tv_b = (
+                        float((pi_eq[:, 1:, :] - pi_eq[:, :-1, :]).abs().sum(dim=-1).mean().item())
+                        if pi_eq.shape[1] > 1
+                        else 0.0
+                    )
                 else:
-                    top1 = torch.argmax(pi, dim=-1)
-                    b_idx = torch.arange(pi.shape[0], device=pi.device)
-                    r_db = r_all[b_idx, top1]
-                    e_db = e_all[b_idx, top1]
-                    c_db = c_all[b_idx, top1]
-                    g_p = g_all[b_idx, top1]
+                    router_logits, pi, r_all, e_all, c_all, g_all = raw_m._forward_core(features)
+                    space_pi = None
+                    dyn_tv_b = 0.0
+                    if cfg.model.infer_moe_tau > 0.0:
+                        w_inf = torch.softmax(
+                            router_logits / float(cfg.model.infer_moe_tau), dim=-1
+                        ).to(dtype=r_all.dtype)
+                        r_db = (r_all * w_inf.unsqueeze(-1).unsqueeze(-1)).sum(dim=1)
+                        e_db = (e_all * w_inf.unsqueeze(-1).unsqueeze(-1)).sum(dim=1)
+                        c_db = (c_all * w_inf.unsqueeze(-1).unsqueeze(-1)).sum(dim=1)
+                        g_p = (g_all * w_inf.unsqueeze(-1)).sum(dim=1)
+                    else:
+                        top1 = torch.argmax(pi, dim=-1)
+                        b_idx = torch.arange(pi.shape[0], device=pi.device)
+                        r_db = r_all[b_idx, top1]
+                        e_db = e_all[b_idx, top1]
+                        c_db = c_all[b_idx, top1]
+                        g_p = g_all[b_idx, top1]
                 mix_pred, voc_wet, _ = console(
                     vocal_in.float(), bgm_st.float(), r_db.float(), e_db.float(), c_db.float(), g_p.float()
                 )
@@ -433,6 +522,11 @@ def run_v3_training(args: argparse.Namespace) -> None:
                 mean_pi = pi.mean(dim=0)
                 for mi in range(cfg.model.num_experts):
                     val_pi_acc[mi] += float(mean_pi[mi].item()) * bsz
+                if space_pi is not None:
+                    mean_sp = space_pi.mean(dim=0)
+                    for si in range(cfg.model.num_space_experts):
+                        val_space_pi_acc[si] += float(mean_sp[si].item()) * bsz
+                    val_dyn_tv_acc += dyn_tv_b * bsz
 
                 if prev_pay is None and (tag_epoch in (0, 1, total_epochs) or (tag_epoch > 0 and tag_epoch % 5 == 0)):
                     prev_pay = (
@@ -444,33 +538,20 @@ def run_v3_training(args: argparse.Namespace) -> None:
                     )
         out_avg: dict[str, Any] = {k: v / max(1, val_items) for k, v in val_totals.items()}
         out_avg["expert_pi"] = [round(x / max(1, val_items), 3) for x in val_pi_acc]
+        if has_factored:
+            out_avg["space_pi"] = [round(x / max(1, val_items), 3) for x in val_space_pi_acc]
+            out_avg["dyn_tv"] = round(val_dyn_tv_acc / max(1, val_items), 4)
         return out_avg, prev_pay
 
     if warm_initialized and start_epoch == 1:
         ep0_avg, _ = _run_val_pass(0)
         ep0_loss = float(ep0_avg.get("loss", math.inf))
-        best_val_loss = ep0_loss
+        ep0_init_val_loss = ep0_loss
         oracle_loss0 = float(val_anchors["oracle_gain_sum"]["loss"])
-        ep0_cpu = {k: v.detach().cpu() for k, v in raw_m.state_dict().items()}
-        ep0_payload: dict[str, Any] = {
-            "epoch": 0,
-            "best_val_loss": best_val_loss,
-            "model_state_dict": ep0_cpu,
-            "optimizer_state_dict": optimizer.state_dict(),
-            "config": cfg.to_dict(),
-            "val_anchors": val_anchors,
-            "history": [],
-            "used_ema": False,
-        }
-        if ema_state is not None:
-            ep0_payload["ema_state_dict"] = {k: v.detach().cpu() for k, v in ema_state.items()}
-        _atomic_torch_save(ep0_payload, local_best)
-        if local_best != save_dir / "best.pt":
-            _atomic_torch_save(ep0_payload, save_dir / "best.pt")
         print(
             f"[ep 00/{total_epochs:02d} INIT] val={ep0_loss:.4f} "
             f"(loud={ep0_avg.get('loudness', 0):.4f}, mix={ep0_avg.get('mix_stft', 0):.4f}) | "
-            f"Δoracle={ep0_loss - oracle_loss0:+.4f} (*init_best*)",
+            f"Δoracle={ep0_loss - oracle_loss0:+.4f} (telemetry only; best.pt tracks ep >= 1)",
             flush=True,
         )
     amp_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
@@ -490,20 +571,37 @@ def run_v3_training(args: argparse.Namespace) -> None:
             t0 = time.perf_counter()
             in_stage2 = epoch > total_stage1
             if in_stage2 and not stage2_lr_reset:
-                best_src = local_best if local_best.is_file() else (save_dir / "best.pt")
-                if best_src.is_file():
+                reloaded_s1 = False
+                for best_src in (local_best_s1, save_dir / "best_stage1.pt", local_best, save_dir / "best.pt"):
+                    if not best_src.is_file():
+                        continue
                     best_ckpt = torch.load(best_src, map_location="cpu", weights_only=False)
+                    ck_ep = int(best_ckpt.get("epoch", 0))
+                    if ck_ep < 1:
+                        print(
+                            f"[voxglue.train_v3] skipping untrained ep={ck_ep} checkpoint ({best_src}) for Stage-2 reload",
+                            flush=True,
+                        )
+                        continue
                     getattr(model, "_orig_mod", model).load_state_dict(best_ckpt["model_state_dict"])
                     if ema_decay > 0.0:
                         ema_state = _init_ema_from_model()
+                        ema_steps = 10_000
                     print(
-                        f"[voxglue.train_v3] reloaded Stage-1 best checkpoint ({best_src}, "
-                        f"val={best_ckpt.get('best_val_loss')}) for Stage-2 polish",
+                        f"[voxglue.train_v3] reloaded trained Stage-1 best checkpoint ({best_src}, "
+                        f"ep={ck_ep}, val={best_ckpt.get('best_s1_val_loss', best_ckpt.get('best_val_loss'))}) for Stage-2 polish",
+                        flush=True,
+                    )
+                    reloaded_s1 = True
+                    break
+                if not reloaded_s1:
+                    print(
+                        "[voxglue.train_v3] keeping live end-of-Stage-1 weights in memory for Stage-2 polish",
                         flush=True,
                     )
                 s2_lr_init = cfg.training.lr * float(cfg.training.stage2_lr_scale)
                 for pg in optimizer.param_groups:
-                    pg["lr"] = s2_lr_init
+                    pg["lr"] = s2_lr_init * float(pg.get("lr_mult", 1.0))
                 scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
                     optimizer, T_max=max(1, total_stage2), eta_min=s2_lr_init * 0.15
                 )
@@ -533,6 +631,9 @@ def run_v3_training(args: argparse.Namespace) -> None:
                 )
                 tau = cfg.training.moe_tau_end
                 min_resp = 0.0
+                mix_min_resp = 0.0
+                router_min_resp = 0.40 * cfg.training.moe_min_resp
+                eff_ent_w = cfg.training.moe_entropy_weight
             else:
                 sampler = stage1_ds.build_weighted_sampler(
                     true_stem_ratio=cfg.training.true_stem_ratio,
@@ -548,7 +649,15 @@ def run_v3_training(args: argparse.Namespace) -> None:
                     pin_memory=device.type == "cuda",
                 )
                 tau = _anneal_tau(epoch, total_stage1, cfg.training.moe_tau_start, cfg.training.moe_tau_end)
-                min_resp = cfg.training.moe_min_resp if (epoch <= 4 and not warm_initialized) else 0.0
+                min_resp = cfg.training.moe_min_resp if epoch <= 4 else 0.0
+                s1_prog = float(epoch - 1) / float(max(1, total_stage1 - 1))
+                mix_min_resp = cfg.training.moe_min_resp * 0.75 * (1.0 - 0.80 * s1_prog)
+                router_min_resp = cfg.training.moe_min_resp * (1.0 - 0.50 * s1_prog)
+                eff_ent_w = (
+                    0.0
+                    if s1_prog < 0.40
+                    else cfg.training.moe_entropy_weight * ((s1_prog - 0.40) / 0.60)
+                )
 
             model.train()
             train_totals: dict[str, float] = {}
@@ -633,33 +742,61 @@ def run_v3_training(args: argparse.Namespace) -> None:
                 features = extractor.extract(vocal_in, bgm_in)
 
                 optimizer.zero_grad(set_to_none=True)
+                is_factored = hasattr(getattr(model, "_orig_mod", model), "forward_routed")
                 if use_amp and scaler is not None:
                     with torch.amp.autocast("cuda", dtype=amp_dtype):
-                        pi, r_all, e_all, c_all, g_all = model.forward_all_experts(features)
-                    pi = pi.float()
-                    r_all = r_all.float()
-                    e_all = e_all.float()
-                    c_all = c_all.float()
-                    g_all = g_all.float()
-                    loss, metrics = criterion.forward_moe(
-                        console,
-                        vocal_in,
-                        bgm_in,
-                        mix_tgt,
-                        v_tgt,
-                        pi,
-                        r_all,
-                        e_all,
-                        c_all,
-                        g_all,
-                        is_true_stem=is_true,
-                        bgm_cut_target_db=bgm_cut_tgt,
-                        tau=tau,
-                        balance_weight=cfg.training.moe_balance_weight,
-                        min_resp=min_resp,
-                        use_checkpoint=use_moe_checkpoint,
-                        gate_pseudo_spatial=cfg.training.gate_pseudo_spatial,
-                    )
+                        if is_factored:
+                            r_db, e_db, c_db, g_p, r_aux = model.forward_routed(
+                                features, tau=tau, min_resp=mix_min_resp
+                            )
+                        else:
+                            pi, r_all, e_all, c_all, g_all = model.forward_all_experts(features)
+                    if is_factored:
+                        loss, metrics = criterion.forward_factored_moe(
+                            console,
+                            vocal_in,
+                            bgm_in,
+                            mix_tgt,
+                            v_tgt,
+                            r_db.float(),
+                            e_db.float(),
+                            c_db.float(),
+                            g_p.float(),
+                            {k: v.float() for k, v in r_aux.items()},
+                            is_true_stem=is_true,
+                            bgm_cut_target_db=bgm_cut_tgt,
+                            balance_weight=cfg.training.moe_balance_weight,
+                            min_resp=router_min_resp,
+                            tv_weight=cfg.training.moe_tv_weight,
+                            entropy_weight=eff_ent_w,
+                            ortho_weight=cfg.training.moe_ortho_weight,
+                            gate_pseudo_spatial=cfg.training.gate_pseudo_spatial,
+                        )
+                    else:
+                        pi = pi.float()
+                        r_all = r_all.float()
+                        e_all = e_all.float()
+                        c_all = c_all.float()
+                        g_all = g_all.float()
+                        loss, metrics = criterion.forward_moe(
+                            console,
+                            vocal_in,
+                            bgm_in,
+                            mix_tgt,
+                            v_tgt,
+                            pi,
+                            r_all,
+                            e_all,
+                            c_all,
+                            g_all,
+                            is_true_stem=is_true,
+                            bgm_cut_target_db=bgm_cut_tgt,
+                            tau=tau,
+                            balance_weight=cfg.training.moe_balance_weight,
+                            min_resp=min_resp,
+                            use_checkpoint=use_moe_checkpoint,
+                            gate_pseudo_spatial=cfg.training.gate_pseudo_spatial,
+                        )
                     scaler.scale(loss).backward()
                     scaler.unscale_(optimizer)
                     torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.training.grad_clip_norm)
@@ -668,37 +805,64 @@ def run_v3_training(args: argparse.Namespace) -> None:
                     scaler.update()
                     step_ok = float(scaler.get_scale()) >= old_scale
                 else:
-                    pi, r_all, e_all, c_all, g_all = model.forward_all_experts(features)
-                    loss, metrics = criterion.forward_moe(
-                        console,
-                        vocal_in,
-                        bgm_in,
-                        mix_tgt,
-                        v_tgt,
-                        pi,
-                        r_all,
-                        e_all,
-                        c_all,
-                        g_all,
-                        is_true_stem=is_true,
-                        bgm_cut_target_db=bgm_cut_tgt,
-                        tau=tau,
-                        balance_weight=cfg.training.moe_balance_weight,
-                        min_resp=min_resp,
-                        use_checkpoint=use_moe_checkpoint,
-                        gate_pseudo_spatial=cfg.training.gate_pseudo_spatial,
-                    )
+                    if is_factored:
+                        r_db, e_db, c_db, g_p, r_aux = model.forward_routed(
+                            features, tau=tau, min_resp=mix_min_resp
+                        )
+                        loss, metrics = criterion.forward_factored_moe(
+                            console,
+                            vocal_in,
+                            bgm_in,
+                            mix_tgt,
+                            v_tgt,
+                            r_db,
+                            e_db,
+                            c_db,
+                            g_p,
+                            r_aux,
+                            is_true_stem=is_true,
+                            bgm_cut_target_db=bgm_cut_tgt,
+                            balance_weight=cfg.training.moe_balance_weight,
+                            min_resp=router_min_resp,
+                            tv_weight=cfg.training.moe_tv_weight,
+                            entropy_weight=eff_ent_w,
+                            ortho_weight=cfg.training.moe_ortho_weight,
+                            gate_pseudo_spatial=cfg.training.gate_pseudo_spatial,
+                        )
+                    else:
+                        pi, r_all, e_all, c_all, g_all = model.forward_all_experts(features)
+                        loss, metrics = criterion.forward_moe(
+                            console,
+                            vocal_in,
+                            bgm_in,
+                            mix_tgt,
+                            v_tgt,
+                            pi,
+                            r_all,
+                            e_all,
+                            c_all,
+                            g_all,
+                            is_true_stem=is_true,
+                            bgm_cut_target_db=bgm_cut_tgt,
+                            tau=tau,
+                            balance_weight=cfg.training.moe_balance_weight,
+                            min_resp=min_resp,
+                            use_checkpoint=use_moe_checkpoint,
+                            gate_pseudo_spatial=cfg.training.gate_pseudo_spatial,
+                        )
                     loss.backward()
                     torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.training.grad_clip_norm)
                     optimizer.step()
                     step_ok = True
 
                 if ema_state is not None and step_ok:
+                    eff_ema = min(ema_decay, (1.0 + float(ema_steps)) / (10.0 + float(ema_steps)))
+                    ema_steps += 1
                     with torch.no_grad():
                         raw_m = getattr(model, "_orig_mod", model)
                         for k, v in raw_m.state_dict().items():
                             if v.is_floating_point():
-                                ema_state[k].mul_(ema_decay).add_(v.detach().float(), alpha=1.0 - ema_decay)
+                                ema_state[k].mul_(eff_ema).add_(v.detach().float(), alpha=1.0 - eff_ema)
                             else:
                                 ema_state[k].copy_(v)
 
@@ -775,6 +939,9 @@ def run_v3_training(args: argparse.Namespace) -> None:
             is_best = val_loss < best_val_loss
             if is_best:
                 best_val_loss = val_loss
+            is_best_s1 = (not in_stage2) and (val_loss < best_s1_val_loss)
+            if is_best_s1:
+                best_s1_val_loss = val_loss
 
             if pending_save_fut is not None:
                 pending_save_fut.result()
@@ -796,6 +963,8 @@ def run_v3_training(args: argparse.Namespace) -> None:
             ckpt_payload: dict[str, Any] = {
                 "epoch": epoch,
                 "best_val_loss": best_val_loss,
+                "best_s1_val_loss": best_s1_val_loss,
+                "ep0_init_val_loss": ep0_init_val_loss,
                 "model_state_dict": cpu_model_state,
                 "optimizer_state_dict": optimizer.state_dict(),
                 "config": cfg.to_dict(),
@@ -804,15 +973,22 @@ def run_v3_training(args: argparse.Namespace) -> None:
             }
             if cpu_ema_state is not None:
                 ckpt_payload["ema_state_dict"] = cpu_ema_state
+                ckpt_payload["ema_steps"] = ema_steps
             _atomic_torch_save(ckpt_payload, local_latest)
             if is_best:
                 best_payload = dict(ckpt_payload)
                 best_payload["model_state_dict"] = best_export_state
                 best_payload["used_ema"] = used_ema_for_best
                 _atomic_torch_save(best_payload, local_best)
+            if is_best_s1:
+                best_s1_payload = dict(ckpt_payload)
+                best_s1_payload["model_state_dict"] = best_export_state
+                best_s1_payload["used_ema"] = used_ema_for_best
+                _atomic_torch_save(best_s1_payload, local_best_s1)
 
             sync_latest = local_latest != drive_latest and (epoch % 3 == 0 or epoch == total_epochs)
             sync_best = is_best and (local_best != save_dir / "best.pt")
+            sync_best_s1 = is_best_s1 and (local_best_s1 != save_dir / "best_stage1.pt")
             do_periodic_export = bool(
                 is_best and args.export_on_finish and (epoch % 5 == 0 or not exported_best_once)
             )
@@ -825,6 +1001,7 @@ def run_v3_training(args: argparse.Namespace) -> None:
                 prev: tuple[str, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = preview_payload,
                 do_latest: bool = sync_latest,
                 do_best: bool = sync_best,
+                do_best_s1: bool = sync_best_s1,
                 do_export: bool = do_periodic_export,
                 state_cpu: dict[str, torch.Tensor] | None = best_export_state if do_periodic_export else None,
             ) -> None:
@@ -836,6 +1013,8 @@ def run_v3_training(args: argparse.Namespace) -> None:
                     _atomic_copy(local_latest, drive_latest)
                 if do_best:
                     _atomic_copy(local_best, save_dir / "best.pt")
+                if do_best_s1:
+                    _atomic_copy(local_best_s1, save_dir / "best_stage1.pt")
                 if do_export and state_cpu is not None:
                     try:
                         exp_m = build_voxglue_model(cfg)
@@ -847,12 +1026,13 @@ def run_v3_training(args: argparse.Namespace) -> None:
             pending_save_fut = save_pool.submit(_async_drive_sync)
 
             ema_tag = f" [{'EMA' if used_ema_for_best else 'raw'}]" if ema_state is not None else ""
+            space_tag = f" | sp_pi={val_avg['space_pi']} tv={val_avg.get('dyn_tv', 0):.3f}" if "space_pi" in val_avg else ""
             print(
                 f"[ep {epoch:02d}/{total_epochs:02d} {'S2' if in_stage2 else 'S1'}] {elapsed:.1f}s | "
                 f"tau={tau:.2f} | train={train_avg.get('loss', 0):.4f} | "
                 f"val={val_loss:.4f}{ema_tag} (loud={val_avg.get('loudness', 0):.4f}, mix={val_avg.get('mix_stft', 0):.4f}) | "
                 f"Δblind={delta_blind:+.4f} ({pct_blind:+.1f}%) | Δoracle={delta_oracle:+.4f} ({pct_oracle:+.1f}%) "
-                f"| exp_resp={train_avg['expert_resp']} {'(*best*)' if is_best else ''}",
+                f"| exp_resp={train_avg['expert_resp']}{space_tag} {'(*best*)' if is_best else ''}",
                 flush=True,
             )
     finally:
@@ -867,7 +1047,7 @@ def run_v3_training(args: argparse.Namespace) -> None:
         export_pack(exp_m, cfg, out_dir=save_dir, fmt="onnx")
 
 
-def main() -> None:
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Train VoxGlue-Base v3 (~8.5M Soft-EM MoE)")
     parser.add_argument("--config", type=str, default="configs/voxglue_v3_dfnet3.yaml")
     parser.add_argument("--corpus-dir", type=str, required=True)
@@ -884,6 +1064,7 @@ def main() -> None:
     parser.add_argument("--stage2-epochs", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--lr", type=float, default=None)
+    parser.add_argument("--new-params-lr-mult", type=float, default=None)
     parser.add_argument("--init-weights", type=str, default=None)
     parser.add_argument("--moe-tau-start", type=float, default=None)
     parser.add_argument("--moe-tau-end", type=float, default=None)
@@ -892,7 +1073,11 @@ def main() -> None:
     parser.add_argument("--ema-decay", type=float, default=None)
     parser.add_argument("--max-draws-per-epoch", type=int, default=2400)
     parser.add_argument("--compile", action="store_true")
-    args = parser.parse_args()
+    return parser
+
+
+def main() -> None:
+    args = build_arg_parser().parse_args()
     run_v3_training(args)
 
 

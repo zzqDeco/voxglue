@@ -898,3 +898,295 @@ class VoxGlueLoss(nn.Module):
                 "expert_pi": router_usage,
             }
         return total_loss, metrics
+
+    def forward_factored_moe(
+        self,
+        console: nn.Module,
+        vocal_dry: torch.Tensor,
+        bgm_stereo: torch.Tensor,
+        mix_target: torch.Tensor,
+        vocal_target: torch.Tensor,
+        rider_db: torch.Tensor,
+        vocal_eq_db: torch.Tensor,
+        bgm_mid_cut_db: torch.Tensor,
+        global_params: torch.Tensor,
+        routing_aux: dict[str, torch.Tensor],
+        *,
+        is_true_stem: torch.Tensor | None = None,
+        bgm_cut_target_db: torch.Tensor | None = None,
+        balance_weight: float = 0.03,
+        min_resp: float = 0.0,
+        tv_weight: float = 0.015,
+        entropy_weight: float = 0.006,
+        ortho_weight: float = 0.05,
+        gate_pseudo_spatial: bool = False,
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
+        """Single-pass differentiable loss for v5 time-varying soft-routed Dyn ⊥ Space MoE.
+
+        Eliminates train/eval soft-blending mismatch (~3x faster than M-pass Soft-EM) while
+        enforcing Switch load-balancing, phrase-rate temporal routing smoothness, decisive
+        per-frame routing entropy, and cross-covariance orthogonality between Dyn and Space routers.
+        """
+        bsz = int(mix_target.shape[0])
+        device = mix_target.device
+        if vocal_target.ndim == 2:
+            vocal_target_stereo = vocal_target.unsqueeze(1).expand(bsz, 2, vocal_target.shape[-1])
+        else:
+            vocal_target_stereo = vocal_target
+
+        if is_true_stem is None:
+            true_mask = torch.ones((bsz,), device=device, dtype=torch.float32)
+        else:
+            true_mask = is_true_stem.to(device=device, dtype=torch.float32).clamp(0.0, 1.0)
+
+        has_any_true = bool((true_mask > 0.0).any().item())
+        cached_mix_targets = self.mr_stft.precompute_stereo_targets(mix_target)
+        cached_loud_targets = precompute_loudness_targets(mix_target, self.sample_rate_hz)
+        cached_voc_targets = (
+            self.mr_stft.precompute_stereo_targets(vocal_target_stereo) if has_any_true else None
+        )
+        cached_voc_loud = (
+            precompute_loudness_targets(vocal_target_stereo, self.sample_rate_hz)
+            if self.w.vocal_loudness > 0.0
+            else None
+        )
+        cached_voc_contour = (
+            precompute_vocal_contour_targets(vocal_target_stereo, self.sample_rate_hz)
+            if (self.w.vocal_contour_aux > 0.0 and has_any_true)
+            else None
+        )
+        cached_voc_active_db = (
+            precompute_active_vocal_db_targets(vocal_target_stereo, self.sample_rate_hz)
+            if (self.w.vocal_lufs_balance_aux > 0.0 and has_any_true)
+            else None
+        )
+        cached_mix_active_db = (
+            precompute_active_vocal_db_targets(mix_target, self.sample_rate_hz)
+            if self.w.mix_lufs_balance_aux > 0.0
+            else None
+        )
+        cached_erb_mix = self.erb_mod.precompute_targets(mix_target) if self.erb_mod is not None else None
+        cached_erb_voc = (
+            self.erb_mod.precompute_targets(vocal_target_stereo)
+            if (self.erb_mod is not None and has_any_true)
+            else None
+        )
+        cached_space_targets = (
+            self.space_env.precompute_targets(vocal_target_stereo)
+            if (self.space_env is not None and has_any_true)
+            else None
+        )
+
+        g_p = global_params.float()
+        use_spatial_gate = bool(gate_pseudo_spatial or self.space_env is not None)
+        if use_spatial_gate:
+            t_col = (true_mask > 0.0).to(dtype=g_p.dtype).unsqueeze(-1)
+            g_eff = torch.cat([g_p[:, :6], g_p[:, 6:8] * t_col, g_p[:, 8:]], dim=-1)
+        else:
+            g_eff = g_p
+
+        v_in = vocal_dry.float()
+        b_in = bgm_stereo.float()
+        r_db = rider_db.float()
+        e_db = vocal_eq_db.float()
+        c_db = bgm_mid_cut_db.float()
+
+        mix_p, voc_wet, _ = console(v_in, b_in, r_db, e_db, c_db, g_eff)
+        mix_l, ms_l = self.mr_stft.forward_stereo_and_mid_side_per_item(mix_p, cached_mix_targets)
+        loud_l = short_term_loudness_loss_per_item(mix_p, cached_loud_targets, self.sample_rate_hz)
+
+        if cached_voc_targets is not None:
+            if self.space_env is not None:
+                voc_l = self.mr_stft.forward_mid_per_item(voc_wet, cached_voc_targets) * true_mask
+            elif gate_pseudo_spatial:
+                voc_lr, voc_ms = self.mr_stft.forward_stereo_and_mid_side_per_item(
+                    voc_wet, cached_voc_targets
+                )
+                voc_l = (0.55 * voc_lr + 0.45 * voc_ms) * true_mask
+            else:
+                voc_l = self.mr_stft.forward_stereo_per_item(voc_wet, cached_voc_targets) * true_mask
+        else:
+            voc_l = mix_l.new_zeros((bsz,))
+
+        smooth_l = _automation_smoothness_per_item(
+            r_db, c_db, e_db, curvature=self.w.curvature_smoothness
+        )
+        tot_l = (
+            self.w.mix_stft * mix_l
+            + self.w.mid_side_stft * ms_l
+            + self.w.vocal_stft * voc_l
+            + self.w.loudness * loud_l
+            + self.w.smoothness * smooth_l
+        )
+        if cached_voc_loud is not None:
+            tot_l = tot_l + self.w.vocal_loudness * short_term_loudness_loss_per_item(
+                voc_wet, cached_voc_loud, self.sample_rate_hz
+            )
+        if cached_voc_contour is not None:
+            tot_l = tot_l + self.w.vocal_contour_aux * vocal_contour_loss_per_item(
+                voc_wet, cached_voc_contour
+            ) * true_mask
+        if cached_voc_active_db is not None:
+            tot_l = tot_l + self.w.vocal_lufs_balance_aux * active_vocal_db_loss_per_item(
+                voc_wet, cached_voc_active_db
+            ) * true_mask
+        if cached_mix_active_db is not None:
+            tot_l = tot_l + self.w.mix_lufs_balance_aux * active_mix_db_loss_per_item(
+                mix_p, cached_mix_active_db
+            )
+        if self.erb_mod is not None and cached_erb_mix is not None:
+            e_mix, m_mix = self.erb_mod.forward_per_item(mix_p, cached_erb_mix)
+            if cached_erb_voc is not None:
+                e_voc, m_voc = self.erb_mod.forward_per_item(voc_wet, cached_erb_voc)
+                e_l = 0.60 * e_mix + 0.40 * e_voc * true_mask
+                m_l = 0.60 * m_mix + 0.40 * m_voc * true_mask
+            else:
+                e_l = e_mix
+                m_l = m_mix
+            tot_l = tot_l + self.w.erb_stft_aux * e_l + self.w.modulation_env_aux * m_l
+        if self.w.comp_squash_reg > 0.0:
+            comp_th_db = -28.0 + 18.0 * g_eff[:, 2].clamp(0.0, 1.0)
+            tot_l = tot_l + self.w.comp_squash_reg * F.relu(-22.5 - comp_th_db).square()
+        if self.w.reverb_tail_reg > 0.0:
+            rev_send = 0.50 * g_eff[:, 7].clamp(0.0, 1.0)
+            rt60_s = 0.4 + 2.0 * g_eff[:, 8].clamp(0.0, 1.0)
+            rev_reg = (
+                F.relu(rt60_s - 1.55).square()
+                + 4.0 * F.relu(rev_send * rt60_s - 0.24).square()
+            ) * (true_mask > 0.0).to(dtype=g_eff.dtype)
+            tot_l = tot_l + self.w.reverb_tail_reg * rev_reg
+        if cached_space_targets is not None and self.space_env is not None:
+            tot_l = tot_l + self.w.stereo_space_env * (
+                self.space_env.forward_per_item(voc_wet, cached_space_targets) * true_mask
+            )
+        cut_tgt_f = (
+            bgm_cut_target_db.float()
+            if (bgm_cut_target_db is not None and self.w.bgm_cut_aux > 0.0)
+            else None
+        )
+        if cut_tgt_f is not None:
+            if self.w.bgm_cut_huber:
+                has_syn = (cut_tgt_f.amax(dim=(1, 2), keepdim=True) > 0.05).float()
+                hop_f = int(getattr(console, "hop_length", 960))
+                t_f = int(c_db.shape[1])
+                usable_f = min(int(v_in.shape[-1]), t_f * hop_f)
+                n_vf = usable_f // max(1, hop_f)
+                if n_vf >= 1:
+                    v_frm = (
+                        v_in[:, : n_vf * hop_f]
+                        .view(bsz, n_vf, hop_f)
+                        .square()
+                        .mean(dim=-1)
+                        .clamp_min(EPS)
+                        .sqrt()
+                    )
+                    if n_vf < t_f:
+                        v_frm = F.pad(v_frm, (0, t_f - n_vf))
+                else:
+                    v_frm = c_db.new_zeros((bsz, t_f))
+                v_ref = v_frm.amax(dim=-1, keepdim=True).clamp_min(1e-5)
+                v_sil = (v_frm < 0.06 * v_ref).float().unsqueeze(-1)
+                w_syn = torch.where(
+                    cut_tgt_f > 0.05,
+                    torch.full_like(cut_tgt_f, float(self.w.bgm_cut_pos_weight)),
+                    torch.ones_like(cut_tgt_f),
+                )
+                w_cut = has_syn * w_syn + (1.0 - has_syn) * (0.5 * v_sil)
+                cut_aux_l = (
+                    F.smooth_l1_loss(c_db, cut_tgt_f, beta=0.25, reduction="none") * w_cut
+                ).mean(dim=(1, 2))
+            else:
+                cut_aux_l = (c_db - cut_tgt_f).abs().mean(dim=(1, 2))
+            tot_l = tot_l + self.w.bgm_cut_aux * cut_aux_l
+
+        audio_loss = tot_l.mean()
+
+        # Routing regularizers on un-floored raw router distributions (prevents hiding behind mixing floor)
+        pi_dyn_raw = routing_aux.get("pi_dyn_raw", routing_aux["pi_dyn_eq"]).float().clamp_min(1e-6)
+        pi_space_raw = routing_aux.get("pi_space_raw", routing_aux["pi_space"]).float().clamp_min(1e-6)
+        pi_dyn_bar = routing_aux["pi_dyn_bar"].float().clamp_min(1e-6)  # (B, K_d)
+        k_dyn = int(pi_dyn_bar.shape[-1])
+        k_space = int(pi_space_raw.shape[-1])
+
+        # 1. Switch-style load balancing for both Dyn and Space routers
+        with torch.no_grad():
+            f_dyn = F.one_hot(pi_dyn_raw.argmax(dim=-1), num_classes=k_dyn).float().mean(dim=(0, 1))
+            f_space = F.one_hot(pi_space_raw.argmax(dim=-1), num_classes=k_space).float().mean(dim=0)
+        p_dyn = pi_dyn_raw.mean(dim=(0, 1))
+        p_space = pi_space_raw.mean(dim=0)
+        bal_loss = float(k_dyn) * (p_dyn * f_dyn).sum() + float(k_space) * (p_space * f_space).sum()
+
+        # 1b. Non-vanishing Huber hinge in log-average-probability space (revives starved logits even at p=1e-30)
+        if min_resp > 0.0:
+            floor_d = max(1e-4, min(float(min_resp), 0.80 / float(k_dyn)))
+            floor_s = max(1e-4, min(float(min_resp), 0.80 / float(k_space)))
+            if "log_pi_dyn" in routing_aux:
+                lp_d = routing_aux["log_pi_dyn"].float()
+                log_p_dyn = torch.logsumexp(lp_d, dim=(0, 1)) - math.log(
+                    float(max(1, lp_d.shape[0] * lp_d.shape[1]))
+                )
+            else:
+                log_p_dyn = torch.log(p_dyn.clamp_min(1e-6))
+            if "log_pi_space" in routing_aux:
+                lp_s = routing_aux["log_pi_space"].float()
+                log_p_space = torch.logsumexp(lp_s, dim=0) - math.log(
+                    float(max(1, lp_s.shape[0]))
+                )
+            else:
+                log_p_space = torch.log(p_space.clamp_min(1e-6))
+            deficit_d = F.relu(math.log(floor_d) - log_p_dyn)
+            deficit_s = F.relu(math.log(floor_s) - log_p_space)
+            dead_floor_loss = 0.15 * (
+                F.smooth_l1_loss(deficit_d, torch.zeros_like(deficit_d), beta=1.0, reduction="sum")
+                + F.smooth_l1_loss(deficit_s, torch.zeros_like(deficit_s), beta=1.0, reduction="sum")
+            )
+        else:
+            dead_floor_loss = audio_loss.new_zeros(())
+
+        # 2. Phrase-rate temporal TV smoothness on Π_dyn(t_eq)
+        if pi_dyn_raw.shape[1] > 1:
+            tv_dyn = (pi_dyn_raw[:, 1:, :] - pi_dyn_raw[:, :-1, :]).abs().sum(dim=-1).mean()
+        else:
+            tv_dyn = audio_loss.new_zeros(())
+
+        # 3. Normalized Shannon entropy encouraging decisive routing specialization
+        h_dyn = -(pi_dyn_raw * torch.log(pi_dyn_raw)).sum(dim=-1).mean() / max(math.log(k_dyn), 1e-6)
+        h_space = -(pi_space_raw * torch.log(pi_space_raw)).sum(dim=-1).mean() / max(math.log(k_space), 1e-6)
+        ent_loss = 0.5 * (h_dyn + h_space)
+
+        # 4. Cross-router covariance orthogonality (Dyn ⊥ Space statistical independence)
+        if bsz >= 2:
+            pi_dyn_raw_bar = pi_dyn_raw.mean(dim=1)
+            pd_c = pi_dyn_raw_bar - pi_dyn_raw_bar.mean(dim=0, keepdim=True)
+            ps_c = pi_space_raw - pi_space_raw.mean(dim=0, keepdim=True)
+            cov = torch.matmul(pd_c.transpose(0, 1), ps_c) / float(max(1, bsz - 1))
+            ortho_loss = cov.square().sum() * float(k_dyn * k_space)
+        else:
+            ortho_loss = audio_loss.new_zeros(())
+
+        total_loss = (
+            audio_loss
+            + float(balance_weight) * bal_loss
+            + dead_floor_loss
+            + float(tv_weight) * tv_dyn
+            + float(entropy_weight) * ent_loss
+            + float(ortho_weight) * ortho_loss
+        )
+
+        with torch.no_grad():
+            metrics: dict[str, Any] = {
+                "loss": float(total_loss.detach().item()),
+                "audio_loss": float(audio_loss.detach().item()),
+                "mix_stft": float(mix_l.mean().item()),
+                "ms_stft": float(ms_l.mean().item()),
+                "voc_stft": float(voc_l.mean().item()),
+                "loudness": float(loud_l.mean().item()),
+                "smooth": float(smooth_l.mean().item()),
+                "balance": float(bal_loss.detach().item()),
+                "dead_floor": float(dead_floor_loss.detach().item()),
+                "dyn_tv": float(tv_dyn.detach().item()),
+                "ortho": float(ortho_loss.detach().item()),
+                "expert_resp": [float(p_dyn[m].item()) for m in range(k_dyn)],
+                "space_pi": [float(p_space[s].item()) for s in range(k_space)],
+            }
+        return total_loss, metrics

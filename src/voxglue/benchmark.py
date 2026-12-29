@@ -522,7 +522,11 @@ def infer_voxglue_batch(
         vocal_in = vocal_dry
     features = extractor.extract(vocal_in, bgm_stereo)
     pi: torch.Tensor | None = None
-    if hasattr(model, "_forward_core"):
+    if hasattr(model, "forward_routed"):
+        r_db, e_db, c_db, g_p, r_aux = model.forward_routed(features, tau=cfg.model.infer_moe_tau)
+        pi = r_aux["pi_dyn_bar"]
+        model._last_routing_aux = r_aux  # type: ignore[attr-defined]
+    elif hasattr(model, "_forward_core"):
         router_logits, pi, r_all, e_all, c_all, g_all = model._forward_core(features)
         if cfg.model.infer_moe_tau > 0.0:
             w_inf = torch.softmax(router_logits / float(cfg.model.infer_moe_tau), dim=-1).to(dtype=r_all.dtype)
@@ -805,6 +809,9 @@ def evaluate_checkpoint_benchmark(
     sr = cfg.audio.sample_rate_hz
     vg_totals: dict[str, float] = {}
     pi_acc = [0.0] * cfg.model.num_experts
+    space_pi_acc = [0.0] * cfg.model.num_space_experts
+    dyn_tv_acc = 0.0
+    has_factored = hasattr(model, "forward_routed")
     g_acc: dict[str, float] = {}
     rider_std_acc = 0.0
     bgm_cut_mean_acc = 0.0
@@ -847,6 +854,14 @@ def evaluate_checkpoint_benchmark(
                 mean_pi = pi.mean(dim=0)
                 for mi in range(cfg.model.num_experts):
                     pi_acc[mi] += float(mean_pi[mi].item()) * bsz
+            if has_factored and hasattr(model, "_last_routing_aux"):
+                r_aux = getattr(model, "_last_routing_aux")
+                mean_sp = r_aux["pi_space"].mean(dim=0)
+                for si in range(cfg.model.num_space_experts):
+                    space_pi_acc[si] += float(mean_sp[si].item()) * bsz
+                pi_eq = r_aux["pi_dyn_eq"]
+                if pi_eq.shape[1] > 1:
+                    dyn_tv_acc += float((pi_eq[:, 1:, :] - pi_eq[:, :-1, :]).abs().sum(dim=-1).mean().item()) * bsz
 
             dec = decode_global_params(g_p, vocal_gain_max_db=cfg.model.vocal_gain_max_db)
             for dk, dv in dec.items():
@@ -879,6 +894,8 @@ def evaluate_checkpoint_benchmark(
     dsp_telemetry["rider_std_db"] = round(rider_std_acc / denom, 4)
     dsp_telemetry["bgm_mid_cut_mean_db"] = round(bgm_cut_mean_acc / denom, 4)
     expert_pi = [round(x / denom, 4) for x in pi_acc] if any(x > 0.0 for x in pi_acc) else []
+    space_pi = [round(x / denom, 4) for x in space_pi_acc] if (has_factored and any(x > 0.0 for x in space_pi_acc)) else []
+    dyn_tv_mean = round(dyn_tv_acc / denom, 4) if has_factored else None
 
     deltas = {
         "vs_raw_dry_sum": _compute_delta_vs_anchor(voxglue_metrics, anchors["raw_dry_sum"]),
@@ -920,6 +937,8 @@ def evaluate_checkpoint_benchmark(
         "voxglue": voxglue_metrics,
         "deltas": deltas,
         "expert_pi": expert_pi,
+        "space_pi": space_pi,
+        "dyn_tv_mean": dyn_tv_mean,
         "dsp_telemetry": dsp_telemetry,
         "level_invariance": level_sweep,
         "exported_previews": exported_previews,
@@ -992,15 +1011,28 @@ def format_benchmark_markdown(reports: dict[str, Any] | list[dict[str, Any]]) ->
 
         tel = rep.get("dsp_telemetry", {})
         if tel:
+            nl_extra = ""
+            if "exciter_drive" in tel:
+                nl_extra = (
+                    f", `exciter={tel.get('exciter_drive', 0):.3f}`, "
+                    f"`transient={tel.get('transient_punch', 0):+.3f}`, "
+                    f"`deess_str={tel.get('deess_strength', 1.0):.2f}x`"
+                )
             lines.append(
                 f"- **DSP Telemetry**: `vocal_gain={tel.get('vocal_gain_db', 0):+.2f} dB`, "
                 f"`comp_thresh={tel.get('comp_thresh_db', 0):.1f} dB`, `comp_ratio={tel.get('comp_ratio', 0):.2f}:1`, "
                 f"`er_send={tel.get('er_send', 0):.3f}`, `reverb_send={tel.get('reverb_send', 0):.3f}`, "
                 f"`rt60={tel.get('reverb_rt60_s', 0):.2f}s`, `rider_std={tel.get('rider_std_db', 0):.2f} dB`, "
-                f"`bgm_mid_cut={tel.get('bgm_mid_cut_mean_db', 0):.2f} dB`"
+                f"`bgm_mid_cut={tel.get('bgm_mid_cut_mean_db', 0):.2f} dB`{nl_extra}"
             )
         if rep.get("expert_pi"):
-            lines.append(f"- **MoE Routing π**: `{rep['expert_pi']}`")
+            if rep.get("space_pi"):
+                lines.append(
+                    f"- **Factored MoE Routing**: `dyn_pi={rep['expert_pi']}`, "
+                    f"`space_pi={rep['space_pi']}`, `dyn_tv={rep.get('dyn_tv_mean', 0):.4f}`"
+                )
+            else:
+                lines.append(f"- **MoE Routing π**: `{rep['expert_pi']}`")
 
         li = rep.get("level_invariance")
         if li:

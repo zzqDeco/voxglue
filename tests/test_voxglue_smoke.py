@@ -2121,6 +2121,304 @@ def test_v4_3_invariance_lpf_blackman_deesser_masked_cut_and_export() -> None:
         assert misses <= 10, f"Stage-2 build_stage2_indices thrashed LRU cache: misses={misses} (expected <= 10)"
 
 
+def test_v5_nonlinear_console_time_varying_router_and_coreai_onnx_export() -> None:
+    """Verifies Console v5 nonlinear modules (±12 dB scale covariance + >3 kHz harmonics),
+    VoxGlueFactoredMoENet (time-varying soft routing + Dyn ⊥ Space orthogonal decoupling + v4 warm transfer),
+    gradient flow, ONNX opset-17 export, and Apple 27 CoreAI `.aimodel` export."""
+    import math
+    import tempfile
+    from pathlib import Path
+
+    from voxglue.config import VoxGlueConfig
+    from voxglue.dsp import DiffVoxConsole
+    from voxglue.export import export_pack
+    from voxglue.losses import VoxGlueLoss
+    from voxglue.model import build_voxglue_model, decode_global_params
+    from voxglue.model_v5 import VoxGlueFactoredMoENet, load_v4_into_v5
+
+    torch.manual_seed(20261228)
+    repo_root = Path(__file__).resolve().parents[1]
+    cfg_v4 = VoxGlueConfig.from_yaml(repo_root / "configs" / "voxglue_v4_3_general.yaml")
+    cfg_v5 = VoxGlueConfig.from_yaml(repo_root / "configs" / "voxglue_v5_general.yaml")
+    cfg_v5_df = VoxGlueConfig.from_yaml(repo_root / "configs" / "voxglue_v5_dfnet3.yaml")
+    assert cfg_v5.model.arch == "v5_factored_moe"
+    assert cfg_v5.model.console_version == 5
+    assert cfg_v5.model.num_global_params == 13
+    assert cfg_v5_df.model.num_space_experts == 4
+
+    # 1. Console v5 nonlinear physical modules: exact identity at neutral + ±12 dB scale covariance + >3 kHz harmonics
+    console = DiffVoxConsole(cfg_v5, reverb_ir_sec=0.5).eval()
+    sr = 48_000
+    n_samples = 48_000  # 1.0 s
+    t = torch.arange(n_samples, dtype=torch.float32) / float(sr)
+    # Bandlimited 2.0 kHz + 3.2 kHz bursty vocal proxy
+    env = (0.2 + 0.8 * torch.sin(2.0 * math.pi * 2.5 * t).clamp_min(0.0)).pow(2.0)
+    x = env * (0.18 * torch.sin(2.0 * math.pi * 1200.0 * t) + 0.08 * torch.sin(2.0 * math.pi * 3200.0 * t))
+    x_batch = x.unsqueeze(0)
+
+    # Exact identity when drive=0 / punch=0
+    y_ex0 = console._apply_harmonic_exciter(x_batch, torch.tensor([0.0]))
+    y_tr0 = console._apply_transient_shaper(x_batch, torch.tensor([0.0]))
+    assert torch.allclose(y_ex0, x_batch, atol=1e-6)
+    assert torch.allclose(y_tr0, x_batch, atol=1e-6)
+
+    # High-frequency harmonic synthesis (> 5 kHz created from 3.2 kHz carrier -> 6.4 kHz 2nd & 9.6 kHz 3rd harmonic)
+    y_ex = console._apply_harmonic_exciter(x_batch, torch.tensor([0.45]))
+    spec_in = torch.fft.rfft(x_batch[0]).abs()
+    spec_out = torch.fft.rfft(y_ex[0]).abs()
+    freqs = torch.fft.rfftfreq(n_samples, d=1.0 / sr)
+    hi_band = (freqs >= 5800.0) & (freqs <= 10200.0)
+    lo_band = freqs <= 1800.0
+    assert spec_out[hi_band].mean().item() > spec_in[hi_band].mean().item() * 5.0 + 1e-3
+    assert torch.allclose(spec_out[lo_band], spec_in[lo_band], rtol=1e-2, atol=1e-1)
+
+    # Exact ±12 dB scale covariance for both nonlinear modules
+    scale = 10.0 ** (12.0 / 20.0)
+    y_ex_scaled = console._apply_harmonic_exciter(x_batch * scale, torch.tensor([0.45]))
+    rel_err_ex = (y_ex_scaled / scale - y_ex).abs().max().item() / (y_ex.abs().max().item() + 1e-8)
+    assert rel_err_ex < 1e-4, f"Exciter broke scale covariance: rel_err={rel_err_ex}"
+
+    y_tr = console._apply_transient_shaper(x_batch, torch.tensor([0.55]))
+    y_tr_scaled = console._apply_transient_shaper(x_batch * scale, torch.tensor([0.55]))
+    rel_err_tr = (y_tr_scaled / scale - y_tr).abs().max().item() / (y_tr.abs().max().item() + 1e-8)
+    assert rel_err_tr < 1e-4, f"Transient shaper broke scale covariance: rel_err={rel_err_tr}"
+
+    # 2. Warm transfer from v4.3 -> v5_factored_moe + forward/backward gradient flow
+    cfg_v4_tiny = VoxGlueConfig.from_dict(cfg_v4.to_dict())
+    cfg_v4_tiny.model.d_model = 64
+    cfg_v4_tiny.model.n_heads = 4
+    cfg_v4_tiny.model.n_blocks = 2
+    cfg_v4_tiny.model.ffn_mult = 2
+    cfg_v4_tiny.model.conv2d_channels = 8
+
+    cfg_v5_tiny = VoxGlueConfig.from_dict(cfg_v5.to_dict())
+    cfg_v5_tiny.model.d_model = 64
+    cfg_v5_tiny.model.n_heads = 4
+    cfg_v5_tiny.model.n_blocks = 2
+    cfg_v5_tiny.model.ffn_mult = 2
+    cfg_v5_tiny.model.conv2d_channels = 8
+
+    m_v4 = build_voxglue_model(cfg_v4_tiny).eval()
+    m_v5 = build_voxglue_model(cfg_v5_tiny)
+    assert isinstance(m_v5, VoxGlueFactoredMoENet)
+
+    feats = torch.randn(2, 500, 171) * 0.4
+    # Give first half and second half distinct energy so time-varying router differs across time
+    feats[:, 250:, :64] += 1.5
+
+    # From-Scratch step-0 near-uniform routing across all 4 Dyn and 4 Space experts
+    with torch.no_grad():
+        _, _, _, _, init_aux = m_v5.forward_routed(feats, tau=0.60, min_resp=0.0)
+        p_d0 = init_aux["pi_dyn_raw"].mean(dim=(0, 1))
+        p_s0 = init_aux["pi_space_raw"].mean(dim=0)
+        assert bool(((p_d0 >= 0.18) & (p_d0 <= 0.32)).all().item()), f"Non-uniform init Dyn routing: {p_d0.tolist()}"
+        assert bool(((p_s0 >= 0.18) & (p_s0 <= 0.32)).all().item()), f"Non-uniform init Space routing: {p_s0.tolist()}"
+
+    copied = load_v4_into_v5(m_v5, m_v4.state_dict())
+    assert copied["copied_trunk"] > 20
+    assert copied["copied_dyn"] > 40
+    assert copied["copied_space"] > 20
+
+    # Verify train_v3 CLI accepts --new-params-lr-mult alongside --init-weights for controlled warm-start
+    from voxglue.train_v3 import build_arg_parser
+
+    parsed = build_arg_parser().parse_args(
+        [
+            "--corpus-dir",
+            "/tmp/corpus",
+            "--save-dir",
+            "/tmp/save",
+            "--init-weights",
+            "/tmp/v43_best.pt",
+            "--lr",
+            "1.25e-4",
+            "--new-params-lr-mult",
+            "2.0",
+        ]
+    )
+    assert parsed.init_weights == "/tmp/v43_best.pt"
+    assert abs(float(parsed.lr) - 1.25e-4) < 1e-12
+    assert abs(float(parsed.new_params_lr_mult) - 2.0) < 1e-12
+
+    # Artificially depress expert #1 logit to verify anti-dead-expert min_resp floor + log-barrier revival
+    with torch.no_grad():
+        m_v5.dyn_router_out.bias[1] = -5.0
+    r_db, e_db, c_db, g_p, r_aux = m_v5.forward_routed(feats, tau=0.25, min_resp=0.06)
+    assert r_db.shape == (2, 500, 1)
+    assert e_db.shape == (2, 25, 12)
+    assert c_db.shape == (2, 500, 8)
+    assert g_p.shape == (2, 13)
+    assert r_aux["pi_dyn_eq"].shape == (2, 25, 4)
+    assert r_aux["pi_dyn_bar"].shape == (2, 4)
+    assert r_aux["pi_space"].shape == (2, 4)
+    # Mixing floor guarantees starved expert #1 still gets >= 0.06 routing weight
+    assert float(r_aux["pi_dyn_eq"][:, :, 1].min().item()) >= 0.059
+    # Time-varying router actually varies across phrase frames
+    tv = (r_aux["pi_dyn_eq"][:, 1:, :] - r_aux["pi_dyn_eq"][:, :-1, :]).abs().sum(dim=-1).mean().item()
+    assert tv > 1e-5, f"Expected non-zero time-varying routing variation, got tv={tv}"
+
+    dec = decode_global_params(g_p, vocal_gain_max_db=cfg_v5_tiny.model.vocal_gain_max_db)
+    assert "exciter_drive" in dec and "transient_punch" in dec and "deess_strength" in dec
+
+    # Single-pass factored MoE loss + dead-expert revival gradient flow into starved expert & router
+    criterion = VoxGlueLoss(cfg_v5_tiny.training.loss_weights, sample_rate_hz=sr)
+    v_dry = x_batch.repeat(2, 1)
+    b_st = torch.randn(2, 2, n_samples) * 0.05
+    mix_tgt = v_dry.unsqueeze(1).repeat(1, 2, 1) + b_st
+    v_tgt = v_dry.unsqueeze(1).repeat(1, 2, 1)
+    loss, met = criterion.forward_factored_moe(
+        console,
+        v_dry,
+        b_st,
+        mix_tgt,
+        v_tgt,
+        r_db,
+        e_db,
+        c_db,
+        g_p,
+        r_aux,
+        balance_weight=0.04,
+        min_resp=0.08,
+        tv_weight=0.015,
+        entropy_weight=0.005,
+        ortho_weight=0.05,
+    )
+    loss.backward()
+    assert met["loss"] > 0.0 and met["dead_floor"] > 0.0 and "space_pi" in met and "dyn_tv" in met
+    # Starved expert #1 must receive negative bias gradient (pushing bias[1] UP to revive!)
+    assert m_v5.dyn_router_out.bias.grad is not None
+    assert float(m_v5.dyn_router_out.bias.grad[1].item()) < -1e-3, (
+        f"Expected negative reviving grad on starved expert #1 bias, got {m_v5.dyn_router_out.bias.grad[1].item()}"
+    )
+    for name_check in (
+        "dyn_router_out.weight",
+        "space_router.4.weight",
+        "dyn_experts.0.phrase_rider_head.2.weight",
+        "dyn_experts.1.vocal_eq_head.2.weight",
+    ):
+        p_obj = dict(m_v5.named_parameters())[name_check]
+        assert p_obj.grad is not None and p_obj.grad.abs().sum().item() > 0.0, f"No grad on {name_check}"
+
+    # 3. Export to ONNX opset-17 AND Apple 27 CoreAI `.aimodel` (if coreai_torch installed)
+    m_v5.eval()
+    with tempfile.TemporaryDirectory() as tmp:
+        out_onnx = export_pack(m_v5, cfg_v5_tiny, out_dir=Path(tmp) / "onnx", fmt="onnx")
+        assert (out_onnx / "model.onnx").is_file()
+        cfg_json = json.loads((out_onnx / "voxglue_config.json").read_text(encoding="utf-8"))
+        assert cfg_json["numGlobalParams"] == 13
+        assert cfg_json["numSpaceExperts"] == 4
+        assert len(cfg_json["outputRanges"]["globalParams"]) == 13
+
+        try:
+            import coreai_torch  # noqa: F401
+
+            out_coreai = export_pack(m_v5, cfg_v5_tiny, out_dir=Path(tmp) / "coreai", fmt="aimodel")
+            assert (out_coreai / "model.aimodel").exists()
+        except ImportError:
+            pass
+
+
+def test_stage2_never_reloads_ep0_on_warm_start() -> None:
+    """Regression guard: Stage 2 must reload trained best_stage1.pt (ep>=1), never untrained ep=0."""
+    import math
+    from voxglue.corpus_v3 import _float_to_i16
+    from voxglue.model import build_voxglue_model
+    from voxglue.train_v3 import build_arg_parser, run_v3_training
+
+    torch.manual_seed(20261229)
+    repo_root = Path(__file__).resolve().parents[1]
+    cfg_v4 = VoxGlueConfig.from_yaml(repo_root / "configs" / "voxglue_v4_3_general.yaml")
+    cfg_v5 = VoxGlueConfig.from_yaml(repo_root / "configs" / "voxglue_v5_general.yaml")
+
+    for c in (cfg_v4, cfg_v5):
+        c.audio.window_frames = 100
+        c.audio.overlap_frames = 20
+        c.model.d_model = 64
+        c.model.n_heads = 4
+        c.model.n_blocks = 2
+        c.model.ffn_mult = 2
+        c.model.conv2d_channels = 8
+        c.training.batch_size = 2
+        c.training.epochs = 1
+        c.training.stage2_true_stem_epochs = 1
+        c.training.stage2_repeats_per_epoch = 1
+        c.training.stage2_replay_ratio = 0.0
+        c.training.varispeed_semitones = 0.0
+        c.training.bgm_mid_mask_aug_db = 0.0
+        c.training.ema_decay = 0.995
+
+    with tempfile.TemporaryDirectory(prefix="voxglue-s2-ep0-guard-") as tmp:
+        tmp_p = Path(tmp)
+        cfg_p = tmp_p / "tiny_v5.yaml"
+        cfg_v5.to_yaml(cfg_p)
+
+        m_v4 = build_voxglue_model(cfg_v4).eval()
+        init_v4_p = tmp_p / "init_v4.pt"
+        torch.save({"epoch": 16, "best_val_loss": 1.0, "model_state_dict": m_v4.state_dict()}, init_v4_p)
+
+        corpus_dir = tmp_p / "corpus"
+        (corpus_dir / "shards").mkdir(parents=True, exist_ok=True)
+        n_win = cfg_v5.audio.window_samples + 4800
+        t = torch.arange(n_win, dtype=torch.float32) / float(cfg_v5.audio.sample_rate_hz)
+        v_clean = (0.12 * torch.sin(2.0 * math.pi * 220.0 * t)).unsqueeze(0).expand(2, -1).contiguous()
+        b_st = (0.08 * torch.sin(2.0 * math.pi * 110.0 * t)).unsqueeze(0).expand(2, -1).contiguous()
+        m_st = v_clean + b_st
+        windows = [
+            {
+                "track_uid": f"musdb18hq/train/tiny_{i}",
+                "is_true_stem": 1,
+                "mix_i16": _float_to_i16(m_st),
+                "bgm_i16": _float_to_i16(b_st),
+                "voc_clean_i16": _float_to_i16(v_clean),
+                "voc_df3_i16": _float_to_i16(v_clean[0]),
+            }
+            for i in range(2)
+        ]
+        torch.save({"windows": windows, "shard_idx": 0}, corpus_dir / "shards" / "shard_0000.pt")
+        torch.save({"windows": windows, "shard_idx": 0}, corpus_dir / "val_gold_musdb18hq.pt")
+
+        save_dir = tmp_p / "save"
+        work_dir = tmp_p / "work"
+        args = build_arg_parser().parse_args(
+            [
+                "--config",
+                str(cfg_p),
+                "--corpus-dir",
+                str(corpus_dir),
+                "--local-corpus-dir",
+                str(tmp_p / "nvme_corpus"),
+                "--save-dir",
+                str(save_dir),
+                "--local-work-dir",
+                str(work_dir),
+                "--init-weights",
+                str(init_v4_p),
+                "--lr",
+                "1.25e-4",
+                "--new-params-lr-mult",
+                "2.0",
+                "--max-draws-per-epoch",
+                "2",
+                "--device",
+                "cpu",
+                "--allow-cpu",
+            ]
+        )
+        run_v3_training(args)
+
+        best_s1_p = save_dir / "best_stage1.pt"
+        best_p = save_dir / "best.pt"
+        latest_p = work_dir / "latest.pt"
+        assert best_s1_p.is_file(), "Missing best_stage1.pt synced to save_dir"
+        assert best_p.is_file(), "Missing best.pt synced to save_dir"
+        ck_s1 = torch.load(best_s1_p, map_location="cpu", weights_only=False)
+        ck_best = torch.load(best_p, map_location="cpu", weights_only=False)
+        ck_latest = torch.load(latest_p, map_location="cpu", weights_only=False)
+        assert int(ck_s1["epoch"]) == 1, f"Expected Stage-1 best epoch == 1, got {ck_s1['epoch']}"
+        assert int(ck_best["epoch"]) >= 1, f"best.pt must never be ep=0, got {ck_best['epoch']}"
+        assert ck_latest.get("ep0_init_val_loss") is not None
+
+
 if __name__ == "__main__":
     test_feature_extractor_shapes_and_ref_mask()
     print("[PASS] test_feature_extractor_shapes_and_ref_mask")
@@ -2160,4 +2458,6 @@ if __name__ == "__main__":
     print("[PASS] test_stratified_shard_block_sampler_zero_thrash")
     test_onnx_export_and_manifest_schema()
     print("[PASS] test_onnx_export_and_manifest_schema")
+    test_v5_nonlinear_console_time_varying_router_and_coreai_onnx_export()
+    print("[PASS] test_v5_nonlinear_console_time_varying_router_and_coreai_onnx_export")
     print("ALL VOXGLUE SMOKE TESTS PASSED")

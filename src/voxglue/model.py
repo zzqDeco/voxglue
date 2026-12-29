@@ -270,10 +270,10 @@ class VoxGlueNet(nn.Module):
 def decode_global_params(
     global_params: torch.Tensor, vocal_gain_max_db: float = 12.0
 ) -> dict[str, torch.Tensor]:
-    """Maps normalized `global_params (B, 10)` in `[0, 1]` to physical DSP parameter ranges."""
+    """Maps normalized `global_params (B, 10|13)` in `[0, 1]` to physical DSP parameter ranges."""
     g = global_params.clamp(0.0, 1.0)
     v_span = float(vocal_gain_max_db)
-    return {
+    out: dict[str, torch.Tensor] = {
         "vocal_gain_db": -v_span + 2.0 * v_span * g[:, 0],
         "bgm_gain_db": -12.0 + 24.0 * g[:, 1],
         "comp_thresh_db": -28.0 + 18.0 * g[:, 2],
@@ -285,10 +285,19 @@ def decode_global_params(
         "reverb_rt60_s": 0.4 + 2.0 * g[:, 8],
         "reverb_damp_ratio": 0.2 + 0.7 * g[:, 9],
     }
+    if g.shape[-1] >= 13:
+        out["exciter_drive"] = 0.55 * g[:, 10]
+        out["transient_punch"] = -0.45 + 1.10 * g[:, 11]
+        out["deess_strength"] = 0.15 + 1.20 * g[:, 12]
+    return out
 
 
 def build_voxglue_model(cfg: VoxGlueConfig) -> nn.Module:
-    """Factory instantiating either `VoxGlueNet` (`arch='v1'`) or `VoxGlueMoENet` (`arch='v3_moe'|'v4_moe'`)."""
+    """Factory instantiating `VoxGlueNet`, `VoxGlueMoENet`, or `VoxGlueFactoredMoENet`."""
+    if cfg.model.arch == "v5_factored_moe":
+        from voxglue.model_v5 import VoxGlueFactoredMoENet
+
+        return VoxGlueFactoredMoENet(cfg)
     if cfg.model.arch in ("v3_moe", "v4_moe"):
         from voxglue.model_v3 import VoxGlueMoENet
 
