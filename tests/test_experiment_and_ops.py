@@ -1,0 +1,271 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Unit tests for declarative experiment orchestration, remote agent, and Colab ops CLI."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import tarfile
+from pathlib import Path
+
+import pytest
+
+from voxglue.colab_ops import (
+    build_mirror_plan,
+    build_remote_probe_invocation,
+    pack_source_archive,
+    resolve_colab_bin,
+)
+from voxglue.experiment import (
+    ExperimentSpec,
+    RuntimePaths,
+    build_comparison_table,
+    build_train_v3_command,
+    resolve_corpus_dir,
+    should_skip_completed_stage,
+    summarize_training_history,
+)
+from voxglue.remote_agent import (
+    extract_latest_status_line,
+    is_pid_alive,
+    read_pid_file,
+    reassemble_chunks,
+    tail_log_delta,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+EXPERIMENTS_DIR = REPO_ROOT / "configs" / "experiments"
+
+
+def test_experiment_yaml_specs_load_and_validate(tmp_path: Path) -> None:
+    expected_files = (
+        "v5_32ep_scratch.yaml",
+        "v5_32ep_warm_v43.yaml",
+        "v5_60ep_scratch.yaml",
+    )
+    loaded: dict[str, ExperimentSpec] = {}
+    for fname in expected_files:
+        spec = ExperimentSpec.from_yaml(EXPERIMENTS_DIR / fname)
+        loaded[fname] = spec
+        assert spec.stages
+        for stage in spec.stages:
+            assert (REPO_ROOT / stage.config_relpath).is_file()
+
+    spec_60 = loaded["v5_60ep_scratch.yaml"]
+    assert spec_60.experiment_id == "v5_60ep_scratch"
+    assert spec_60.remote_prefix == "pipeline_v5_60ep"
+    assert spec_60.done_flag == "/content/ALL_DONE_V5_60EP"
+    assert spec_60.report_prefix == "v5_60ep_issue8_benchmark"
+    assert [s.name for s in spec_60.stages] == ["dfnet3_v5_60ep", "general_v5_60ep"]
+    for stage in spec_60.stages:
+        assert stage.epochs == 48
+        assert stage.stage2_epochs == 12
+        assert stage.ema_decay == pytest.approx(0.9965)
+        assert stage.max_draws_per_epoch == 20350
+    assert [b.name for b in spec_60.baselines] == [
+        "v5_32ep_scratch",
+        "v5_32ep_warm",
+        "v4.3",
+        "v4.2_full",
+    ]
+
+    spec_warm = loaded["v5_32ep_warm_v43.yaml"]
+    assert all(s.lr == pytest.approx(0.000125) for s in spec_warm.stages)
+    assert all(s.new_params_lr_mult == pytest.approx(2.0) for s in spec_warm.stages)
+    assert all(len(s.init_weights_candidates) == 2 for s in spec_warm.stages)
+
+    bad_yaml = tmp_path / "bad_spec.yaml"
+    bad_yaml.write_text(
+        "experiment_id: bad\ntitle: Bad\nremote_prefix: p\ndone_flag: /tmp/d\n"
+        "report_prefix: r\nstages:\n  - name: s1\n    profile: general\n"
+        "    config_relpath: configs/voxglue_v5_general.yaml\n    epochs: 0\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="epochs >= 1"):
+        ExperimentSpec.from_yaml(bad_yaml)
+
+
+def test_experiment_build_train_v3_command_and_stage_skip(tmp_path: Path) -> None:
+    drive_corpus = tmp_path / "drive_corpus"
+    local_corpus = tmp_path / "local_corpus"
+    local_corpus.mkdir()
+    assert resolve_corpus_dir(drive_corpus, local_corpus) == local_corpus
+    (drive_corpus / "shards").mkdir(parents=True)
+    assert resolve_corpus_dir(drive_corpus, local_corpus) == drive_corpus
+
+    paths = RuntimePaths(
+        repo_dir=REPO_ROOT,
+        corpus_dir=drive_corpus,
+        local_corpus_dir=local_corpus,
+        runs_dir=tmp_path / "runs",
+        work_root=tmp_path / "work",
+        drive_runs_dir=None,
+        report_out_dir=tmp_path / "out",
+    )
+
+    spec_60 = ExperimentSpec.from_yaml(EXPERIMENTS_DIR / "v5_60ep_scratch.yaml")
+    cmd = build_train_v3_command(spec_60.stages[0], paths, python_executable="/usr/bin/python3")
+    assert cmd[:4] == ["/usr/bin/python3", "-u", "-m", "voxglue.train_v3"]
+    assert "--epochs" in cmd and cmd[cmd.index("--epochs") + 1] == "48"
+    assert "--stage2-epochs" in cmd and cmd[cmd.index("--stage2-epochs") + 1] == "12"
+    assert "--ema-decay" in cmd and cmd[cmd.index("--ema-decay") + 1] == "0.9965"
+    assert "--max-draws-per-epoch" in cmd and cmd[cmd.index("--max-draws-per-epoch") + 1] == "20350"
+    assert "--amp" in cmd and "--auto-batch" in cmd and "--resume" in cmd and "--export-on-finish" in cmd
+
+    # Warm-start command with resolved --init-weights, --lr, --new-params-lr-mult
+    init_ckpt = tmp_path / "v43_best.pt"
+    init_ckpt.write_bytes(b"ckpt")
+    warm_spec_yaml = tmp_path / "warm.yaml"
+    warm_spec_yaml.write_text(
+        f"""
+experiment_id: warm_test
+title: Warm Test
+remote_prefix: pipe_warm
+done_flag: /tmp/done
+report_prefix: rep_warm
+stages:
+  - name: g_warm
+    profile: general
+    config_relpath: configs/voxglue_v5_general.yaml
+    epochs: 24
+    stage2_epochs: 8
+    lr: 0.000125
+    new_params_lr_mult: 2.0
+    init_weights_candidates:
+      - {tmp_path / 'missing.pt'}
+      - {init_ckpt}
+""",
+        encoding="utf-8",
+    )
+    warm_spec = ExperimentSpec.from_yaml(warm_spec_yaml)
+    warm_cmd = build_train_v3_command(warm_spec.stages[0], paths)
+    assert warm_cmd[warm_cmd.index("--lr") + 1] == "0.000125"
+    assert warm_cmd[warm_cmd.index("--new-params-lr-mult") + 1] == "2.0"
+    assert warm_cmd[warm_cmd.index("--init-weights") + 1] == str(init_ckpt)
+
+    # Resume stage-skip logic
+    assert not should_skip_completed_stage(0, spec_60.stages, paths)
+    s0_save = paths.stage_save_dir(spec_60.stages[0].name)
+    s0_save.mkdir(parents=True)
+    (s0_save / "best.pt").write_bytes(b"best")
+    assert not should_skip_completed_stage(0, spec_60.stages, paths)
+
+    s1_work = paths.stage_work_dir(spec_60.stages[1].name)
+    s1_work.mkdir(parents=True)
+    (s1_work / "latest.pt").write_bytes(b"latest")
+    assert should_skip_completed_stage(0, spec_60.stages, paths)
+    assert not should_skip_completed_stage(1, spec_60.stages, paths)
+
+
+def test_experiment_history_summary_and_comparison_table() -> None:
+    history = [
+        {"epoch": 0, "in_stage2": False, "val": {"loss": 1.2224}},
+        {"epoch": 1, "in_stage2": False, "val": {"loss": 1.2601}},
+        {"epoch": 18, "in_stage2": False, "val": {"loss": 1.2190}},
+        {"epoch": 25, "in_stage2": True, "val": {"loss": 1.2095}},
+        {"epoch": 32, "in_stage2": True, "val": {"loss": 1.2110}},
+    ]
+    summary = summarize_training_history(history)
+    assert summary["num_epochs"] == 4
+    assert summary["ep0_val_loss"] == pytest.approx(1.2224)
+    assert summary["best_s1_epoch"] == 18
+    assert summary["best_s1_val_loss"] == pytest.approx(1.2190)
+    assert summary["best_epoch"] == 25
+    assert summary["best_val_loss"] == pytest.approx(1.2095)
+    assert summary["final_val_loss"] == pytest.approx(1.2110)
+
+    spec_60 = ExperimentSpec.from_yaml(EXPERIMENTS_DIR / "v5_60ep_scratch.yaml")
+    stage_reports = {
+        "dfnet3_v5_60ep": {"checkpoint_epoch": 54, "voxglue": {"loss": 1.895000}},
+        "general_v5_60ep": {"checkpoint_epoch": 52, "voxglue": {"loss": 1.215000}},
+    }
+    comparisons, md = build_comparison_table(spec_60, stage_reports)
+    assert comparisons["dfnet3"]["winner"] == "v5_60ep_scratch"
+    assert comparisons["dfnet3"]["delta_vs_v5_32ep_warm"] == pytest.approx(1.895000 - 1.900590)
+    assert comparisons["general"]["winner"] == "v5_32ep_scratch"
+    assert comparisons["general"]["delta_vs_v5_32ep_scratch"] == pytest.approx(1.215000 - 1.212663)
+    assert "| **dfnet3** |" in md
+    assert "| **general** |" in md
+    assert "`v5_60ep_scratch`" in md
+    assert "`v5_32ep_scratch`" in md
+
+
+def test_ops_remote_agent_log_tail_pid_and_reassemble(tmp_path: Path) -> None:
+    log_p = tmp_path / "train.log"
+    off_p = tmp_path / "train.offset"
+    pid_p = tmp_path / "train.pid"
+
+    assert read_pid_file(pid_p) == -1
+    assert not is_pid_alive(-1)
+    pid_p.write_text(str(os.getpid()), encoding="utf-8")
+    assert read_pid_file(pid_p) == os.getpid()
+    assert is_pid_alive(os.getpid())
+
+    log_p.write_text("line1\n[ep 01/60 S1] 41.2s | val=1.9500\n", encoding="utf-8")
+    delta1 = tail_log_delta(log_p, off_p)
+    assert "line1" in delta1 and "[ep 01/60 S1]" in delta1
+    assert tail_log_delta(log_p, off_p) == ""
+
+    with log_p.open("a", encoding="utf-8") as fh:
+        fh.write("progress\r[ep 02/60 S1] 40.8s | val=1.9300\n")
+    delta2 = tail_log_delta(log_p, off_p)
+    assert "[ep 02/60 S1]" in delta2 and "line1" not in delta2
+    assert extract_latest_status_line(log_p) == "[ep 02/60 S1] 40.8s | val=1.9300"
+
+    # Log truncation resets offset cleanly to 0
+    log_p.write_text("fresh\n", encoding="utf-8")
+    assert tail_log_delta(log_p, off_p) == "fresh\n"
+
+    # Chunk reassembly success + corruption detection
+    payload = b"0123456789abcdef" * 1024
+    expected_sha = hashlib.sha256(payload).hexdigest()
+    p0 = tmp_path / "blob.p000"
+    p1 = tmp_path / "blob.p001"
+    p0.write_bytes(payload[:5000])
+    p1.write_bytes(payload[5000:])
+    dst = tmp_path / "out" / "blob.bin"
+    got_sha = reassemble_chunks(dst, [p0, p1], len(payload), expected_sha)
+    assert got_sha == expected_sha
+    assert dst.read_bytes() == payload
+    assert not p0.exists() and not p1.exists()
+
+    bad0 = tmp_path / "bad.p000"
+    bad0.write_bytes(b"corrupted")
+    with pytest.raises(ValueError, match="size mismatch"):
+        reassemble_chunks(tmp_path / "out" / "bad.bin", [bad0], len(payload), expected_sha)
+
+
+def test_ops_pack_source_deterministic_and_mirror_plan(tmp_path: Path) -> None:
+    tar1 = tmp_path / "pack1.tar.gz"
+    tar2 = tmp_path / "pack2.tar.gz"
+    meta1 = pack_source_archive(REPO_ROOT, tar1)
+    meta2 = pack_source_archive(REPO_ROOT, tar2)
+
+    assert meta1["sha256"] == meta2["sha256"]
+    assert meta1["size_bytes"] == meta2["size_bytes"]
+    assert meta1["file_count"] == meta2["file_count"] > 10
+
+    with tarfile.open(tar1, "r:gz") as tf:
+        names = set(tf.getnames())
+    assert "pyproject.toml" in names
+    assert "src/voxglue/experiment.py" in names
+    assert "src/voxglue/remote_agent.py" in names
+    assert "src/voxglue/colab_ops.py" in names
+    assert "configs/experiments/v5_60ep_scratch.yaml" in names
+    assert not any("__pycache__" in n or ".git/" in n or n.endswith(".pyc") for n in names)
+
+    spec_60 = ExperimentSpec.from_yaml(EXPERIMENTS_DIR / "v5_60ep_scratch.yaml")
+    plan_running = build_mirror_plan(spec_60, tmp_path / "mirror", include_reports=False)
+    assert len(plan_running) == 8
+    assert plan_running[0][1] == tmp_path / "mirror" / "ckpt_mirror" / "dfnet3_v5_60ep" / "latest.pt"
+
+    plan_done = build_mirror_plan(spec_60, tmp_path / "mirror", include_reports=True)
+    assert len(plan_done) == 10
+    assert plan_done[-2][1] == tmp_path / "mirror" / "eval" / "v5_60ep_issue8_benchmark.json"
+    assert plan_done[-1][1] == tmp_path / "mirror" / "eval" / "v5_60ep_issue8_benchmark.md"
+
+    probe_code = build_remote_probe_invocation(spec_60)
+    assert "voxglue.remote_agent" in probe_code
+    assert "/content/pipeline_v5_60ep.log" in probe_code
+    assert "/content/ALL_DONE_V5_60EP" in probe_code
+    assert resolve_colab_bin("/custom/bin/colab") == "/custom/bin/colab"

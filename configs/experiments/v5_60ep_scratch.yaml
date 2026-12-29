@@ -1,0 +1,44 @@
+experiment_id: v5_60ep_scratch
+title: "VoxGlue v5 60-Epoch From-Scratch (48 S1 + 12 S2)"
+remote_prefix: pipeline_v5_60ep
+done_flag: /content/ALL_DONE_V5_60EP
+report_prefix: v5_60ep_issue8_benchmark
+eval_batch_size: 8
+eval_seed: 20261224
+eval_num_previews: 4
+run_level_sweep: true
+
+stages:
+  - name: dfnet3_v5_60ep
+    profile: dfnet3
+    config_relpath: configs/voxglue_v5_dfnet3.yaml
+    epochs: 48
+    stage2_epochs: 12
+    ema_decay: 0.9965
+    max_draws_per_epoch: 20350
+
+  - name: general_v5_60ep
+    profile: general
+    config_relpath: configs/voxglue_v5_general.yaml
+    epochs: 48
+    stage2_epochs: 12
+    ema_decay: 0.9965
+    max_draws_per_epoch: 20350
+
+baselines:
+  - name: v5_32ep_scratch
+    losses:
+      general: 1.212663
+      dfnet3: 1.914675
+  - name: v5_32ep_warm
+    losses:
+      general: 1.213249
+      dfnet3: 1.900590
+  - name: v4.3
+    losses:
+      general: 1.222229
+      dfnet3: 1.941657
+  - name: v4.2_full
+    losses:
+      general: 1.226972
+      dfnet3: 1.947343
