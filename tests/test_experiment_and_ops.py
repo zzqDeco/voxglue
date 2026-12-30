@@ -558,3 +558,35 @@ def test_gpu_side_int16_unpack_and_varispeed_parity(tmp_path: Path) -> None:
         assert t_out.shape[-1] == target_n
         assert torch.isfinite(t_out).all()
 
+
+def test_compute_max_cached_shards_g4_full_ram_and_bounded_fallback() -> None:
+    """Verify post-compaction RAM cache sizing fits 149 G4 shards while staying bounded on smaller VMs."""
+    import os
+
+    from voxglue.remote_agent import is_pgrp_alive
+    from voxglue.train_v3 import compute_max_cached_shards
+
+    shard_bytes = [int(146.4 * (1024.0**3) / 149)] * 149
+
+    # G4 general profile: caches all 149 shards even at 121.3 GiB or 165.0 GiB MemAvailable
+    mc_121, tot_gb, eff_gb = compute_max_cached_shards(shard_bytes, 121.3, "general")
+    assert mc_121 == 149
+    assert abs(tot_gb - 146.4) < 0.2
+    assert eff_gb < 100.0
+
+    mc_165, _, _ = compute_max_cached_shards(shard_bytes, 165.0, "general")
+    assert mc_165 == 149
+
+    # G4 dfnet3 profile at full MemAvailable caches all 149 shards
+    mc_df3, _, _ = compute_max_cached_shards(shard_bytes, 165.0, "dfnet3")
+    assert mc_df3 == 149
+
+    # Smaller 78 GiB host safely caps below 149 shards to prevent OOM
+    mc_small, _, _ = compute_max_cached_shards(shard_bytes, 78.0, "general")
+    assert 4 <= mc_small < 149
+
+    # Process-group liveness check works on current pgrp and returns False on invalid pgid
+    assert is_pgrp_alive(os.getpgrp()) is True
+    assert is_pgrp_alive(-1) is False
+
+

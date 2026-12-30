@@ -57,6 +57,21 @@ def is_pid_alive(pid: int) -> bool:
         return False
 
 
+def is_pgrp_alive(pgid: int) -> bool:
+    """Returns True if any process in process group `pgid` still exists."""
+    if pgid <= 0:
+        return False
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
 def tail_log_delta(log_path: Path, offset_path: Path) -> str:
     """Reads new bytes appended to `log_path` since `offset_path`, resetting on truncation."""
     if not log_path.is_file():
@@ -266,8 +281,12 @@ def cmd_launch(args: argparse.Namespace) -> int:
     done_flag = Path(args.done_flag)
 
     existing_pid = read_pid_file(pid_path)
-    if existing_pid > 0 and existing_pid != os.getpid() and is_pid_alive(existing_pid):
-        for sig, wait_s in ((signal.SIGTERM, 5.0), (signal.SIGKILL, 2.0)):
+    if (
+        existing_pid > 0
+        and existing_pid != os.getpid()
+        and (is_pid_alive(existing_pid) or is_pgrp_alive(existing_pid))
+    ):
+        for sig, wait_s in ((signal.SIGTERM, 6.0), (signal.SIGKILL, 4.0)):
             try:
                 os.killpg(existing_pid, sig)
             except OSError:
@@ -276,11 +295,15 @@ def cmd_launch(args: argparse.Namespace) -> int:
                 except OSError:
                     pass
             deadline = time.monotonic() + wait_s
-            while time.monotonic() < deadline and is_pid_alive(existing_pid):
+            while time.monotonic() < deadline and (
+                is_pid_alive(existing_pid) or is_pgrp_alive(existing_pid)
+            ):
                 time.sleep(0.25)
-            if not is_pid_alive(existing_pid):
+            if not is_pid_alive(existing_pid) and not is_pgrp_alive(existing_pid):
                 break
-        print(f"[remote_agent] Retired previous experiment PID={existing_pid}", flush=True)
+        # Give Linux kernel brief time to complete exit_mmap reclamation of ~90 GiB host RAM / VRAM.
+        time.sleep(1.0)
+        print(f"[remote_agent] Retired previous experiment PID/PGID={existing_pid}", flush=True)
 
     done_flag.unlink(missing_ok=True)
     offset_path.unlink(missing_ok=True)

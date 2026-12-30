@@ -9,6 +9,7 @@ import json
 import math
 import shutil
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -167,6 +168,29 @@ def _iter_cuda_prefetched(
         yield cur_batch
 
 
+def compute_max_cached_shards(
+    shard_sizes_bytes: Sequence[int],
+    avail_ram_gb: float,
+    vocal_profile: str,
+) -> tuple[int, float, float]:
+    """Sizes the in-RAM shard LRU cache using measured post-compaction stem footprints."""
+    n_shards = len(shard_sizes_bytes)
+    if n_shards <= 0:
+        return 1, 0.0, 0.0
+    total_shard_gb = sum(int(s) for s in shard_sizes_bytes) / (1024.0**3)
+    # _compact_window_inplace drops unused profile stems + stereo-pseudo mix_i16 (~0.61x general, ~0.72x dfnet3)
+    compact_factor = 0.65 if vocal_profile != "dfnet3" else 0.76
+    eff_shard_gb = total_shard_gb * compact_factor
+    avg_shard_gb = max(0.25, eff_shard_gb / max(1, n_shards))
+    headroom_gb = 22.0 if avail_ram_gb >= 120.0 else (26.0 if avail_ram_gb >= 80.0 else 18.0)
+    usable_ram_gb = max(6.0, float(avail_ram_gb) - headroom_gb)
+    if eff_shard_gb * 1.04 <= usable_ram_gb:
+        max_cached = n_shards
+    else:
+        max_cached = max(4, min(n_shards, int(usable_ram_gb / (avg_shard_gb * 1.12))))
+    return max_cached, total_shard_gb, eff_shard_gb
+
+
 def run_v3_training(args: argparse.Namespace) -> None:
     cfg = VoxGlueConfig.from_yaml(args.config)
     if args.epochs is not None:
@@ -240,17 +264,11 @@ def run_v3_training(args: argparse.Namespace) -> None:
     train_shards, val_shard = _stage_shards_locally(corpus_dir, shard_cache_dir)
 
     avail_ram = available_host_ram_gb()
-    # Size LRU shard cache accounting for profile-aware in-memory compaction + glibc headroom (zero-swap hosts)
-    total_shard_gb = sum(p.stat().st_size for p in train_shards) / (1024.0**3)
-    compact_factor = 0.82 if cfg.training.vocal_profile != "dfnet3" else 0.90
-    eff_shard_gb = total_shard_gb * compact_factor
-    avg_shard_gb = max(0.30, eff_shard_gb / max(1, len(train_shards)))
-    headroom_gb = 38.0 if avail_ram < 120.0 else 28.0
-    usable_ram_gb = max(6.0, avail_ram - headroom_gb)
-    if eff_shard_gb * 1.08 <= usable_ram_gb:
-        max_cached = len(train_shards)
-    else:
-        max_cached = max(4, min(len(train_shards), int(usable_ram_gb / (avg_shard_gb * 1.25))))
+    max_cached, total_shard_gb, eff_shard_gb = compute_max_cached_shards(
+        [p.stat().st_size for p in train_shards],
+        avail_ram,
+        cfg.training.vocal_profile,
+    )
     print(
         f"[voxglue.train_v3] staged {len(train_shards)} shards (disk={total_shard_gb:.1f} GiB, "
         f"compact_ram~={eff_shard_gb:.1f} GiB) + gold val ({time.perf_counter() - t_stage0:.1f}s) | "
