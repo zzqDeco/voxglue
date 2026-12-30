@@ -397,3 +397,164 @@ baselines:
     assert q_args.exit_on_complete is True
     assert q_args.retire_local_pid == 1234
     assert q_args.wait_for_file == [str(f1)]
+
+
+def test_diff_vox_console_compiled_time_domain_parity_and_grad() -> None:
+    import torch
+
+    from voxglue.config import VoxGlueConfig
+    from voxglue.dsp import DiffVoxConsole
+
+    cfg = VoxGlueConfig.from_yaml(REPO_ROOT / "configs" / "voxglue_v5_general.yaml")
+    console_eager = DiffVoxConsole(cfg, compile_time_domain=False)
+    console_comp = DiffVoxConsole(cfg, compile_time_domain=True)
+
+    n_samples = 24_000  # 0.5s @ 48 kHz
+    t_frames = 25
+    t_eq = 5
+    for bsz in (3, 2):
+        gen = torch.Generator().manual_seed(100 + bsz)
+        v_in = torch.randn(bsz, n_samples, generator=gen) * 0.2
+        bgm = torch.randn(bsz, 2, n_samples, generator=gen) * 0.2
+        r_e = (torch.randn(bsz, t_frames, 1, generator=gen) * 2.0).requires_grad_(True)
+        e_e = (torch.randn(bsz, t_eq, len(cfg.bands.vocal_eq_centers_hz), generator=gen) * 1.5).requires_grad_(True)
+        c_e = (torch.rand(bsz, t_frames, len(cfg.bands.bgm_mid_cut_centers_hz), generator=gen) * 1.5).requires_grad_(True)
+        g_e = (torch.randn(bsz, cfg.model.num_global_params, generator=gen) * 0.4).requires_grad_(True)
+
+        r_c = r_e.detach().clone().requires_grad_(True)
+        e_c = e_e.detach().clone().requires_grad_(True)
+        c_c = c_e.detach().clone().requires_grad_(True)
+        g_c = g_e.detach().clone().requires_grad_(True)
+
+        mix_e, vw_e, bg_e = console_eager(v_in, bgm, r_e, e_e, c_e, g_e)
+        mix_c, vw_c, bg_c = console_comp(v_in, bgm, r_c, e_c, c_c, g_c)
+
+        assert float((mix_e - mix_c).abs().max().item()) < 1e-4
+        assert float((vw_e - vw_c).abs().max().item()) < 1e-4
+        assert float((bg_e - bg_c).abs().max().item()) < 1e-4
+
+        loss_e = mix_e.square().mean() + 0.5 * vw_e.square().mean() + 0.25 * bg_e.square().mean()
+        loss_c = mix_c.square().mean() + 0.5 * vw_c.square().mean() + 0.25 * bg_c.square().mean()
+        loss_e.backward()
+        loss_c.backward()
+
+        for ge, gc_t in ((r_e.grad, r_c.grad), (e_e.grad, e_c.grad), (c_e.grad, c_c.grad), (g_e.grad, g_c.grad)):
+            assert ge is not None and gc_t is not None
+            assert torch.isfinite(gc_t).all()
+            assert float((ge - gc_t).abs().max().item()) < 1e-4
+
+
+def test_gpu_side_int16_unpack_and_varispeed_parity(tmp_path: Path) -> None:
+    import torch
+    from torch.utils.data import DataLoader
+
+    from voxglue.corpus_v3 import VoxGlueV3ShardDataset, _float_to_i16
+    from voxglue.degradation import unpack_audio_batch_on_device
+
+    n_win = 16_000
+    target_n = 12_000
+    gen = torch.Generator().manual_seed(77)
+
+    # 3 windows covering true_stem, pseudo_stereo (mix_i16 popped in compaction), and general stereo clean
+    def _rand_i16(*shape: int) -> torch.Tensor:
+        return _float_to_i16(torch.randn(*shape, generator=gen) * 0.35)
+
+    w_true = {
+        "track_uid": "musdb/t0",
+        "is_true_stem": 1,
+        "source_tier": "true_stem",
+        "mix_i16": _rand_i16(2, n_win),
+        "bgm_i16": _rand_i16(2, n_win),
+        "voc_clean_i16": _rand_i16(2, n_win),
+        "voc_df3_i16": _rand_i16(n_win),
+    }
+    w_pstereo = {
+        "track_uid": "pseudo/p0",
+        "is_true_stem": 0,
+        "source_tier": "pseudo_stereo",
+        "mix_i16": _rand_i16(2, n_win),
+        "bgm_i16": _rand_i16(2, n_win),
+        "voc_clean_i16": _rand_i16(2, n_win),
+        "voc_df3_i16": _rand_i16(n_win),
+    }
+    w_sfx = {
+        "track_uid": "gtsinger/g0",
+        "is_true_stem": 0,
+        "source_tier": "studio_fx",
+        "mix_i16": _rand_i16(2, n_win),
+        "bgm_i16": _rand_i16(2, n_win),
+        "voc_clean_i16": _rand_i16(2, n_win),
+        "voc_raw_dry_i16": _rand_i16(n_win),
+        "voc_df3_i16": _rand_i16(n_win),
+    }
+    shard_path = tmp_path / "shard_0000.pt"
+    torch.save({"windows": [w_true, w_pstereo, w_sfx]}, shard_path)
+
+    ds_i16 = VoxGlueV3ShardDataset(
+        [shard_path],
+        vocal_profile="general",
+        target_samples=n_win,
+        varispeed_semitones=0.0,
+        deterministic=True,
+        defer_varispeed_to_device=True,
+        defer_stem_derivation=True,
+    )
+    ds_f32 = VoxGlueV3ShardDataset(
+        [shard_path],
+        vocal_profile="general",
+        target_samples=n_win,
+        varispeed_semitones=0.0,
+        deterministic=True,
+        defer_varispeed_to_device=False,
+    )
+    batch_i16 = next(iter(DataLoader(ds_i16, batch_size=3, shuffle=False)))
+    batch_f32 = next(iter(DataLoader(ds_f32, batch_size=3, shuffle=False)))
+
+    assert batch_i16["vocal_mono"].dtype == torch.int16
+    assert batch_i16["vocal_stereo"].dtype == torch.int16
+    assert batch_i16["bgm_stereo"].dtype == torch.int16
+    assert batch_i16["mix_stereo"].dtype == torch.int16
+    assert batch_i16["derive_voc_mono"].tolist() == [True, True, False]
+    assert batch_i16["derive_mix"].tolist() == [False, True, False]
+
+    dev = torch.device("cpu")
+    vm, vt, bg, mx = unpack_audio_batch_on_device(
+        batch_i16,
+        dev,
+        max_semitones=0.0,
+        target_samples=n_win,
+        deterministic=True,
+        gpu_varispeed=True,
+    )
+    assert vm.dtype == torch.float32 and vm.shape == (3, n_win)
+    # Within 1 int16 LSB (~3.1e-5) for stereo-to-mono fold & clamped int16 sum
+    assert float((vm - batch_f32["vocal_mono"]).abs().max().item()) < 5e-5
+    assert float((vt - batch_f32["vocal_stereo"]).abs().max().item()) < 1e-6
+    assert float((bg - batch_f32["bgm_stereo"]).abs().max().item()) < 1e-6
+    assert float((mx - batch_f32["mix_stereo"]).abs().max().item()) < 5e-5
+
+    # Also verify non-deterministic int16-gather varispeed resampling
+    ds_train = VoxGlueV3ShardDataset(
+        [shard_path],
+        vocal_profile="general",
+        target_samples=target_n,
+        varispeed_semitones=1.5,
+        deterministic=False,
+        defer_varispeed_to_device=True,
+        defer_stem_derivation=True,
+    )
+    b_tr = next(iter(DataLoader(ds_train, batch_size=3, shuffle=False)))
+    vm2, vt2, bg2, mx2 = unpack_audio_batch_on_device(
+        b_tr,
+        dev,
+        max_semitones=1.5,
+        target_samples=target_n,
+        deterministic=False,
+        gpu_varispeed=True,
+        rng=torch.Generator().manual_seed(99),
+    )
+    for t_out in (vm2, vt2, bg2, mx2):
+        assert t_out.dtype == torch.float32
+        assert t_out.shape[-1] == target_n
+        assert torch.isfinite(t_out).all()
+

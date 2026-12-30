@@ -1693,6 +1693,7 @@ class VoxGlueV3ShardDataset(Dataset[dict[str, torch.Tensor]]):
         seed: int = 2026,
         max_cached_shards: int = 12,
         defer_varispeed_to_device: bool = False,
+        defer_stem_derivation: bool = False,
         parent_dataset: VoxGlueV3ShardDataset | None = None,
     ) -> None:
         super().__init__()
@@ -1704,6 +1705,7 @@ class VoxGlueV3ShardDataset(Dataset[dict[str, torch.Tensor]]):
         self.seed = seed
         self.max_cached_shards = max(1, int(max_cached_shards))
         self.defer_varispeed_to_device = bool(defer_varispeed_to_device)
+        self.defer_stem_derivation = bool(defer_stem_derivation)
 
         if parent_dataset is not None:
             self.shard_paths = parent_dataset.shard_paths
@@ -1981,32 +1983,58 @@ class VoxGlueV3ShardDataset(Dataset[dict[str, torch.Tensor]]):
         if self.defer_varispeed_to_device:
             bgm_i16 = w["bgm_i16"]
             vc_raw = w["voc_clean_i16"]
-            voc_target_i16 = vc_raw.expand(2, -1) if vc_raw.shape[0] == 1 else vc_raw
-            mix_i16 = w.get("mix_i16")
-            if mix_i16 is None:
-                n_m = min(bgm_i16.shape[-1], voc_target_i16.shape[-1])
-                mix_i16 = (
-                    bgm_i16[:, :n_m].to(torch.int32) + voc_target_i16[:, :n_m].to(torch.int32)
-                ).clamp_(-32767, 32767).to(torch.int16)
+            raw_mix_i16 = w.get("mix_i16")
+            derive_mix = raw_mix_i16 is None and self.defer_stem_derivation
+
             if self.vocal_profile == "dfnet3" and "voc_df3_i16" in w:
                 voc_in_i16 = w["voc_df3_i16"]
+                derive_voc_mono = False
             elif "voc_raw_dry_i16" in w:
                 voc_in_i16 = w["voc_raw_dry_i16"]
+                derive_voc_mono = False
             elif vc_raw.shape[0] == 1:
                 voc_in_i16 = vc_raw[0]
+                derive_voc_mono = False
+            elif self.defer_stem_derivation:
+                # Zero-copy 1D slice; stereo-to-mono fold runs on GPU in unpack_audio_batch_on_device
+                voc_in_i16 = vc_raw[0]
+                derive_voc_mono = True
             else:
-                voc_in_i16 = ((vc_raw[0].to(torch.int32) + vc_raw[1].to(torch.int32)) >> 1).to(torch.int16)
+                voc_in_i16 = ((vc_raw[0].to(torch.int32) + vc_raw[1].to(torch.int32)) >> 1).to(
+                    torch.int16
+                )
+                derive_voc_mono = False
+
             n_raw = min(
                 voc_in_i16.shape[-1],
-                voc_target_i16.shape[-1],
+                vc_raw.shape[-1],
                 bgm_i16.shape[-1],
-                mix_i16.shape[-1],
+                raw_mix_i16.shape[-1] if raw_mix_i16 is not None else bgm_i16.shape[-1],
             )
+            if self.deterministic:
+                n_raw = min(n_raw, self.target_samples)
+
+            voc_target_i16 = (
+                vc_raw[:, :n_raw].expand(2, -1).contiguous()
+                if vc_raw.shape[0] == 1
+                else vc_raw[:, :n_raw]
+            )
+            if raw_mix_i16 is not None:
+                mix_out_i16 = raw_mix_i16[:, :n_raw]
+            elif derive_mix:
+                # Zero-copy placeholder when mix_i16 was compacted out; reconstructed on GPU
+                mix_out_i16 = bgm_i16[:, :n_raw]
+            else:
+                mix_out_i16 = (
+                    bgm_i16[:, :n_raw].to(torch.int32) + voc_target_i16[:, :n_raw].to(torch.int32)
+                ).clamp_(-32767, 32767).to(torch.int16)
             return {
                 "vocal_mono": voc_in_i16[:n_raw],
-                "vocal_stereo": voc_target_i16[:, :n_raw],
+                "vocal_stereo": voc_target_i16,
                 "bgm_stereo": bgm_i16[:, :n_raw],
-                "mix_stereo": mix_i16[:, :n_raw],
+                "mix_stereo": mix_out_i16,
+                "derive_voc_mono": torch.tensor(derive_voc_mono, dtype=torch.bool),
+                "derive_mix": torch.tensor(derive_mix, dtype=torch.bool),
                 "is_true_stem": torch.tensor(float(is_true), dtype=torch.float32),
                 "vocal_sup_weight": torch.tensor(voc_sup_w, dtype=torch.float32),
             }

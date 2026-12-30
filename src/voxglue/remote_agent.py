@@ -16,6 +16,7 @@ import hashlib
 import importlib
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -263,6 +264,23 @@ def cmd_launch(args: argparse.Namespace) -> int:
     pid_path = Path(args.pid_path)
     offset_path = Path(args.offset_path)
     done_flag = Path(args.done_flag)
+
+    existing_pid = read_pid_file(pid_path)
+    if existing_pid > 0 and existing_pid != os.getpid() and is_pid_alive(existing_pid):
+        for sig, wait_s in ((signal.SIGTERM, 5.0), (signal.SIGKILL, 2.0)):
+            try:
+                os.killpg(existing_pid, sig)
+            except OSError:
+                try:
+                    os.kill(existing_pid, sig)
+                except OSError:
+                    pass
+            deadline = time.monotonic() + wait_s
+            while time.monotonic() < deadline and is_pid_alive(existing_pid):
+                time.sleep(0.25)
+            if not is_pid_alive(existing_pid):
+                break
+        print(f"[remote_agent] Retired previous experiment PID={existing_pid}", flush=True)
 
     done_flag.unlink(missing_ok=True)
     offset_path.unlink(missing_ok=True)

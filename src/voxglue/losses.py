@@ -920,6 +920,7 @@ class VoxGlueLoss(nn.Module):
         entropy_weight: float = 0.006,
         ortho_weight: float = 0.05,
         gate_pseudo_spatial: bool = False,
+        has_any_true_override: bool | None = None,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         """Single-pass differentiable loss for v5 time-varying soft-routed Dyn ⊥ Space MoE.
 
@@ -939,7 +940,11 @@ class VoxGlueLoss(nn.Module):
         else:
             true_mask = is_true_stem.to(device=device, dtype=torch.float32).clamp(0.0, 1.0)
 
-        has_any_true = bool((true_mask > 0.0).any().item())
+        has_any_true = (
+            bool((true_mask > 0.0).any().item())
+            if has_any_true_override is None
+            else bool(has_any_true_override)
+        )
         cached_mix_targets = self.mr_stft.precompute_stereo_targets(mix_target)
         cached_loud_targets = precompute_loudness_targets(mix_target, self.sample_rate_hz)
         cached_voc_targets = (

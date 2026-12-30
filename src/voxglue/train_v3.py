@@ -27,6 +27,7 @@ from voxglue.degradation import (
     apply_covariant_gain_aug,
     apply_covariant_headroom_aug,
     apply_covariant_varispeed_batch,
+    unpack_audio_batch_on_device,
 )
 from voxglue.dsp import DiffVoxConsole
 from voxglue.export import export_pack
@@ -112,6 +113,58 @@ def _anneal_tau(epoch: int, total_epochs: int, tau_start: float, tau_end: float)
         return tau_end
     progress = min(1.0, max(0.0, float(epoch - 1) / float(total_epochs - 1)))
     return tau_start * ((tau_end / max(tau_start, 1e-4)) ** progress)
+
+
+def _iter_cuda_prefetched(
+    loader: DataLoader[dict[str, torch.Tensor]],
+    device: torch.device,
+) -> Any:
+    """Overlaps int16 PCIe H2D transfers with GPU compute via a dedicated CUDA copy stream."""
+    if device.type != "cuda":
+        yield from loader
+        return
+
+    copy_stream = torch.cuda.Stream(device=device)
+    main_stream = torch.cuda.current_stream(device=device)
+
+    def _stage_to_gpu(cpu_batch: dict[str, torch.Tensor]) -> dict[str, Any]:
+        sup_cpu = cpu_batch.get("vocal_sup_weight", cpu_batch["is_true_stem"])
+        has_any_true = bool((sup_cpu > 0.0).any().item())
+        dv_cpu = cpu_batch.get("derive_voc_mono")
+        dm_cpu = cpu_batch.get("derive_mix")
+        has_derive_voc = bool(dv_cpu.any().item()) if dv_cpu is not None else False
+        has_derive_mix = bool(dm_cpu.any().item()) if dm_cpu is not None else False
+        staged: dict[str, Any] = {
+            "_has_any_true": has_any_true,
+            "_has_derive_voc": has_derive_voc,
+            "_has_derive_mix": has_derive_mix,
+        }
+        with torch.cuda.stream(copy_stream):
+            for k, v in cpu_batch.items():
+                if isinstance(v, torch.Tensor):
+                    staged[k] = v.to(device, non_blocking=True)
+                else:
+                    staged[k] = v
+        return staged
+
+    it = iter(loader)
+    try:
+        next_batch = _stage_to_gpu(next(it))
+    except StopIteration:
+        return
+
+    while True:
+        main_stream.wait_stream(copy_stream)
+        cur_batch = next_batch
+        for v in cur_batch.values():
+            if isinstance(v, torch.Tensor) and v.is_cuda:
+                v.record_stream(main_stream)
+        try:
+            next_batch = _stage_to_gpu(next(it))
+        except StopIteration:
+            yield cur_batch
+            break
+        yield cur_batch
 
 
 def run_v3_training(args: argparse.Namespace) -> None:
@@ -215,6 +268,7 @@ def run_v3_training(args: argparse.Namespace) -> None:
         deterministic=False,
         max_cached_shards=max_cached,
         defer_varispeed_to_device=gpu_varispeed,
+        defer_stem_derivation=gpu_varispeed,
     )
     stage2_ds = VoxGlueV3ShardDataset(
         train_shards,
@@ -225,6 +279,7 @@ def run_v3_training(args: argparse.Namespace) -> None:
         deterministic=False,
         max_cached_shards=max_cached,
         defer_varispeed_to_device=gpu_varispeed,
+        defer_stem_derivation=gpu_varispeed,
         parent_dataset=stage1_ds,
     )
     val_ds = VoxGlueV3ShardDataset(
@@ -236,6 +291,7 @@ def run_v3_training(args: argparse.Namespace) -> None:
         deterministic=True,
         max_cached_shards=1,
         defer_varispeed_to_device=gpu_varispeed,
+        defer_stem_derivation=gpu_varispeed,
     )
     print(
         f"[voxglue.train_v3] datasets ready in {time.perf_counter() - t_ds0:.1f}s (shared RAM cache)",
@@ -455,21 +511,14 @@ def run_v3_training(args: argparse.Namespace) -> None:
             if device.type == "cuda":
                 torch.cuda.manual_seed_all(20261224)
             for batch in val_loader:
-                v_mono = batch["vocal_mono"].to(device, non_blocking=True)
-                v_tgt = batch["vocal_stereo"].to(device, non_blocking=True)
-                bgm_st = batch["bgm_stereo"].to(device, non_blocking=True)
-                mix_tgt = batch["mix_stereo"].to(device, non_blocking=True)
-
-                if gpu_varispeed:
-                    v_mono, v_tgt, bgm_st, mix_tgt = apply_covariant_varispeed_batch(
-                        v_mono,
-                        v_tgt,
-                        bgm_st,
-                        mix_tgt,
-                        max_semitones=0.0,
-                        target_samples=cfg.audio.window_samples,
-                        deterministic=True,
-                    )
+                v_mono, v_tgt, bgm_st, mix_tgt = unpack_audio_batch_on_device(
+                    batch,
+                    device,
+                    max_semitones=0.0,
+                    target_samples=cfg.audio.window_samples,
+                    deterministic=True,
+                    gpu_varispeed=gpu_varispeed,
+                )
 
                 vocal_dry = val_degrader(v_mono)
                 if cfg.audio.pre_anchor_vocal_lufs:
@@ -687,28 +736,31 @@ def run_v3_training(args: argparse.Namespace) -> None:
             n_steps = 0
 
             pbar = tqdm(
-                train_loader,
+                _iter_cuda_prefetched(train_loader, device),
+                total=len(train_loader),
                 desc=f"Ep {epoch:02d}/{total_epochs:02d} [{'S2' if in_stage2 else 'S1'}]",
                 leave=False,
                 mininterval=5.0,
             )
             for batch in pbar:
-                v_mono = batch["vocal_mono"].to(device, non_blocking=True)
-                v_tgt = batch["vocal_stereo"].to(device, non_blocking=True)
-                bgm_st = batch["bgm_stereo"].to(device, non_blocking=True)
-                mix_tgt = batch["mix_stereo"].to(device, non_blocking=True)
-                is_true = batch.get("vocal_sup_weight", batch["is_true_stem"]).to(device, non_blocking=True)
+                batch_has_any_true = batch.get("_has_any_true")
+                is_true_raw = batch.get("vocal_sup_weight", batch["is_true_stem"])
+                if batch_has_any_true is None:
+                    batch_has_any_true = bool((is_true_raw > 0.0).any().item())
+                is_true = (
+                    is_true_raw
+                    if is_true_raw.device == device
+                    else is_true_raw.to(device, non_blocking=True)
+                )
 
-                if gpu_varispeed:
-                    v_mono, v_tgt, bgm_st, mix_tgt = apply_covariant_varispeed_batch(
-                        v_mono,
-                        v_tgt,
-                        bgm_st,
-                        mix_tgt,
-                        max_semitones=cfg.training.varispeed_semitones,
-                        target_samples=cfg.audio.window_samples,
-                        deterministic=False,
-                    )
+                v_mono, v_tgt, bgm_st, mix_tgt = unpack_audio_batch_on_device(
+                    batch,
+                    device,
+                    max_semitones=cfg.training.varispeed_semitones,
+                    target_samples=cfg.audio.window_samples,
+                    deterministic=False,
+                    gpu_varispeed=gpu_varispeed,
+                )
 
                 if cfg.training.covariant_headroom_min_db < 0.0:
                     v_mono, v_tgt, bgm_st, mix_tgt = apply_covariant_headroom_aug(
@@ -793,6 +845,7 @@ def run_v3_training(args: argparse.Namespace) -> None:
                             entropy_weight=eff_ent_w,
                             ortho_weight=cfg.training.moe_ortho_weight,
                             gate_pseudo_spatial=cfg.training.gate_pseudo_spatial,
+                            has_any_true_override=batch_has_any_true,
                         )
                     else:
                         pi = pi.float()
@@ -850,6 +903,7 @@ def run_v3_training(args: argparse.Namespace) -> None:
                             entropy_weight=eff_ent_w,
                             ortho_weight=cfg.training.moe_ortho_weight,
                             gate_pseudo_spatial=cfg.training.gate_pseudo_spatial,
+                            has_any_true_override=batch_has_any_true,
                         )
                     else:
                         pi, r_all, e_all, c_all, g_all = model.forward_all_experts(features)

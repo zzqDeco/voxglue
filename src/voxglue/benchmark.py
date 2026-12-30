@@ -30,7 +30,11 @@ from torch.utils.data import DataLoader
 
 from voxglue.config import VoxGlueConfig
 from voxglue.corpus_v3 import VoxGlueV3ShardDataset
-from voxglue.degradation import DryVocalDegrader, apply_covariant_varispeed_batch
+from voxglue.degradation import (
+    DryVocalDegrader,
+    apply_covariant_varispeed_batch,
+    unpack_audio_batch_on_device,
+)
 from voxglue.dsp import DiffVoxConsole
 from voxglue.features import VoxGlueFeatureExtractor
 from voxglue.losses import VoxGlueLoss
@@ -575,21 +579,14 @@ def evaluate_validation_anchors(
         if device.type == "cuda":
             torch.cuda.manual_seed_all(seed)
         for batch in val_loader:
-            v_mono = batch["vocal_mono"].to(device, non_blocking=True)
-            v_tgt = batch["vocal_stereo"].to(device, non_blocking=True)
-            bgm_st = batch["bgm_stereo"].to(device, non_blocking=True)
-            mix_tgt = batch["mix_stereo"].to(device, non_blocking=True)
-
-            if gpu_varispeed:
-                v_mono, v_tgt, bgm_st, mix_tgt = apply_covariant_varispeed_batch(
-                    v_mono,
-                    v_tgt,
-                    bgm_st,
-                    mix_tgt,
-                    max_semitones=0.0,
-                    target_samples=cfg.audio.window_samples,
-                    deterministic=True,
-                )
+            v_mono, v_tgt, bgm_st, mix_tgt = unpack_audio_batch_on_device(
+                batch,
+                device,
+                max_semitones=0.0,
+                target_samples=cfg.audio.window_samples,
+                deterministic=True,
+                gpu_varispeed=gpu_varispeed,
+            )
 
             vocal_dry = val_degrader(v_mono)
             bsz = int(vocal_dry.shape[0])
@@ -669,21 +666,14 @@ def evaluate_level_invariance(
             if device.type == "cuda":
                 torch.cuda.manual_seed_all(seed)
             for batch in val_loader:
-                v_mono = batch["vocal_mono"].to(device, non_blocking=True)
-                v_tgt = batch["vocal_stereo"].to(device, non_blocking=True)
-                bgm_st = batch["bgm_stereo"].to(device, non_blocking=True)
-                mix_tgt = batch["mix_stereo"].to(device, non_blocking=True)
-
-                if gpu_varispeed:
-                    v_mono, v_tgt, bgm_st, mix_tgt = apply_covariant_varispeed_batch(
-                        v_mono,
-                        v_tgt,
-                        bgm_st,
-                        mix_tgt,
-                        max_semitones=0.0,
-                        target_samples=cfg.audio.window_samples,
-                        deterministic=True,
-                    )
+                v_mono, v_tgt, bgm_st, mix_tgt = unpack_audio_batch_on_device(
+                    batch,
+                    device,
+                    max_semitones=0.0,
+                    target_samples=cfg.audio.window_samples,
+                    deterministic=True,
+                    gpu_varispeed=gpu_varispeed,
+                )
 
                 vocal_dry = val_degrader(v_mono) * scale
                 bsz = int(vocal_dry.shape[0])
@@ -771,6 +761,7 @@ def evaluate_checkpoint_benchmark(
         deterministic=True,
         max_cached_shards=1,
         defer_varispeed_to_device=gpu_varispeed,
+        defer_stem_derivation=gpu_varispeed,
     )
     val_loader = DataLoader(
         val_ds,
@@ -825,21 +816,14 @@ def evaluate_checkpoint_benchmark(
         if device.type == "cuda":
             torch.cuda.manual_seed_all(seed)
         for batch_idx, batch in enumerate(val_loader):
-            v_mono = batch["vocal_mono"].to(device, non_blocking=True)
-            v_tgt = batch["vocal_stereo"].to(device, non_blocking=True)
-            bgm_st = batch["bgm_stereo"].to(device, non_blocking=True)
-            mix_tgt = batch["mix_stereo"].to(device, non_blocking=True)
-
-            if gpu_varispeed:
-                v_mono, v_tgt, bgm_st, mix_tgt = apply_covariant_varispeed_batch(
-                    v_mono,
-                    v_tgt,
-                    bgm_st,
-                    mix_tgt,
-                    max_semitones=0.0,
-                    target_samples=cfg.audio.window_samples,
-                    deterministic=True,
-                )
+            v_mono, v_tgt, bgm_st, mix_tgt = unpack_audio_batch_on_device(
+                batch,
+                device,
+                max_semitones=0.0,
+                target_samples=cfg.audio.window_samples,
+                deterministic=True,
+                gpu_varispeed=gpu_varispeed,
+            )
 
             vocal_dry = val_degrader(v_mono)
             bsz = int(vocal_dry.shape[0])
