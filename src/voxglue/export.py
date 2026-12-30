@@ -21,8 +21,12 @@ from voxglue.model import build_voxglue_model
 OUTPUT_NAMES = ["rider_db", "vocal_eq_db", "bgm_mid_cut_db", "global_params"]
 WEIGHTS_LICENSE = "CC BY-NC-SA 4.0"
 WEIGHTS_ATTRIBUTION = (
-    "VoxGlue v4 (Apache-2.0 code); weights trained on MUSDB18-HQ / MedleyDB / MoisesDB "
+    "VoxGlue v5.0 (Apache-2.0 code); weights trained on MUSDB18-HQ / MedleyDB / MoisesDB "
     "(CC BY-NC-SA 4.0, non-commercial only)"
+)
+WEIGHTS_ATTRIBUTION_DFNET3 = (
+    "VoxGlue v5.0 (Apache-2.0 code); weights trained on MUSDB18-HQ / MedleyDB / MoisesDB "
+    "with DFNet3 vocal profile (CC BY-NC-SA 4.0, non-commercial only)"
 )
 
 
@@ -92,6 +96,11 @@ def write_model_manifest(
 ) -> Path:
     digest, size_bytes = canonical_sha256_and_size(artifact_path)
     min_os = "27.0" if fmt in ("aimodel", "aimodelc") else "10.0"
+    attribution = (
+        WEIGHTS_ATTRIBUTION_DFNET3
+        if cfg.training.vocal_profile == "dfnet3"
+        else WEIGHTS_ATTRIBUTION
+    )
     manifest: dict[str, Any] = {
         "schemaVersion": 1,
         "generatedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -103,7 +112,7 @@ def write_model_manifest(
                 "sha256": digest,
                 "sizeBytes": max(1, size_bytes),
                 "weightsLicense": WEIGHTS_LICENSE,
-                "attribution": WEIGHTS_ATTRIBUTION,
+                "attribution": attribution,
                 "minOsVersion": min_os,
                 "nonCommercialOnly": True,
             }

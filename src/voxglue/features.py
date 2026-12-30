@@ -273,7 +273,21 @@ class VoxGlueFeatureExtractor(nn.Module):
                 v_p90 = track_anchors[0].to(device=device, dtype=dtype).view(bsz, 1, 1)
                 b_p75 = track_anchors[1].to(device=device, dtype=dtype).view(bsz, 1, 1)
             else:
-                v_p90 = torch.quantile(v_rms.float(), 0.90, dim=1, keepdim=True).to(dtype=dtype)
+                if self.cfg.active_v_p90:
+                    v_rms_f = v_rms.float()
+                    v_max = v_rms_f.amax(dim=1, keepdim=True)
+                    v_thr = v_max - (26.0 / DB_NORM_SCALE)
+                    v_p90_list: list[torch.Tensor] = []
+                    for bi in range(bsz):
+                        seq = v_rms_f[bi, :, 0]
+                        act = seq[seq >= v_thr[bi, 0, 0]]
+                        if act.numel() >= 4:
+                            v_p90_list.append(torch.quantile(act, 0.90))
+                        else:
+                            v_p90_list.append(torch.quantile(seq, 0.90))
+                    v_p90 = torch.stack(v_p90_list, dim=0).view(bsz, 1, 1).to(dtype=dtype)
+                else:
+                    v_p90 = torch.quantile(v_rms.float(), 0.90, dim=1, keepdim=True).to(dtype=dtype)
                 b_p75 = torch.quantile(b_rms.float(), 0.75, dim=1, keepdim=True).to(dtype=dtype)
             v_p90_seq = v_p90.expand(bsz, target_frames, 1)
             v_rel = (v_rms - v_p90_seq).clamp(-2.0, 2.0)

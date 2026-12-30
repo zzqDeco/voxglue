@@ -36,8 +36,9 @@ def compute_track_loudness_anchors(
     b_mid = 0.5 * (b[0, :usable] + b[1, :usable])
     b_rms = torch.sqrt(b_mid.float().view(n_frames, hop_length).square().mean(dim=-1).clamp_min(1e-8))
 
-    # Filter active vocal frames (> -55 dBFS) when estimating whole-song vocal P90
-    active_v = v_rms[v_rms > 1.78e-3]
+    # Filter active vocal frames using scale-invariant relative threshold (-26 dB below max, > 1e-6)
+    v_max = v_rms.amax()
+    active_v = v_rms[(v_rms > 0.05 * v_max) & (v_rms > 1e-6)]
     v_p90_lin = torch.quantile(active_v, 0.90) if active_v.numel() >= 4 else torch.quantile(v_rms, 0.90)
     b_p75_lin = torch.quantile(b_rms, 0.75)
     v_p90_norm = _amp_to_norm_db(v_p90_lin.view(1))
@@ -74,6 +75,18 @@ def render_full_track(
     n_total = min(v_full.shape[-1], b_full.shape[-1])
     v_full = v_full[:n_total]
     b_full = b_full[:, :n_total]
+
+    if cfg.audio.pre_anchor_vocal_lufs:
+        from voxglue.benchmark import apply_vocal_pre_anchor
+
+        # Single song-wide blind scalar pre-anchor: exact level invariance while preserving
+        # 100% of natural intra-song verse-to-chorus macro dynamic contrast!
+        v_full, _ = apply_vocal_pre_anchor(
+            v_full,
+            b_full,
+            sample_rate_hz=cfg.audio.sample_rate_hz,
+            target_db=cfg.audio.pre_anchor_target_db,
+        )
 
     win_s = cfg.audio.window_samples
     ov_s = cfg.audio.overlap_frames * cfg.audio.hop_length

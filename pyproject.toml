@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "voxglue"
-version = "0.1.0"
+version = "0.5.0"
 description = "Differentiable neural automatic mixing controller for vocal and accompaniment stems"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -26,8 +26,11 @@ coreai = ["coreai-core", "coreai-torch"]
 
 [project.scripts]
 voxglue-train = "voxglue.train:main"
+voxglue-train-v3 = "voxglue.train_v3:main"
 voxglue-export = "voxglue.export:main"
 voxglue-eval = "voxglue.benchmark:main"
+voxglue-experiment = "voxglue.experiment:main"
+voxglue-colab = "voxglue.colab_ops:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

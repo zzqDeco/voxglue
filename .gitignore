@@ -10,6 +10,7 @@ build/
 dist/
 
 # Local data, training runs, and checkpoints (never commit)
+.runtime/
 datasets/
 runs/
 checkpoints/

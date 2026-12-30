@@ -30,7 +30,11 @@ from torch.utils.data import DataLoader
 
 from voxglue.config import VoxGlueConfig
 from voxglue.corpus_v3 import VoxGlueV3ShardDataset
-from voxglue.degradation import DryVocalDegrader, apply_covariant_varispeed_batch
+from voxglue.degradation import (
+    DryVocalDegrader,
+    apply_covariant_varispeed_batch,
+    unpack_audio_batch_on_device,
+)
 from voxglue.dsp import DiffVoxConsole
 from voxglue.features import VoxGlueFeatureExtractor
 from voxglue.losses import VoxGlueLoss
@@ -180,45 +184,26 @@ def match_integrated_lufs(
     return scaled[0] if unbatched else scaled
 
 
-def compute_anchor_mixes(
+@torch.no_grad()
+def apply_vocal_pre_anchor(
     vocal_dry: torch.Tensor,
     bgm_stereo: torch.Tensor,
-    vocal_target: torch.Tensor | None = None,
     sample_rate_hz: int = 48_000,
-    blind_vocal_to_bgm_db: float = DEFAULT_BLIND_VOCAL_TO_BGM_DB,
-) -> dict[str, dict[str, torch.Tensor]]:
-    """Constructs the three standardized static-gain Baseline Anchors (`Issue #8`).
+    target_db: float = DEFAULT_BLIND_VOCAL_TO_BGM_DB,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Strictly blind K-weighted active-RMS vocal pre-anchoring (shared by Anchor-Blind-LUFS & v4.1).
 
-    Args:
-      vocal_dry: `(B, N)` mono dry vocal stem.
-      bgm_stereo: `(B, 2, N)` stereo accompaniment stem.
-      vocal_target: optional `(B, 2, N)` or `(B, N)` ground-truth reference vocal stem
-        (used ONLY by `oracle_gain_sum`; never read by `raw_dry_sum` or `blind_lufs_sum`).
+    Accepts either batched `(B, N)` + `(B, 2, N)` or single-track `(N,)` + `(2, N)`.
+    Uses purely relative frame-energy quantiles so multiplying `vocal_dry` by any constant `c > 0`
+    leaves the active VAD mask invariant and yields bit-identical anchored output within `±30 dB`.
     """
-    if vocal_dry.ndim != 2 or bgm_stereo.ndim != 3:
-        raise ValueError(
-            f"Expected vocal_dry (B, N) and bgm_stereo (B, 2, N), got {tuple(vocal_dry.shape)} and {tuple(bgm_stereo.shape)}"
-        )
-    bsz, n_samples = vocal_dry.shape
-    v_dry = vocal_dry.float()
-    b_st = bgm_stereo.float()
-    anchors: dict[str, dict[str, torch.Tensor]] = {}
+    unbatched = vocal_dry.ndim == 1
+    v_dry = vocal_dry.float().unsqueeze(0) if unbatched else vocal_dry.float()
+    b_st = bgm_stereo.float().unsqueeze(0) if bgm_stereo.ndim == 2 else bgm_stereo.float()
+    bsz, n_samples = v_dry.shape
 
-    # 1. Anchor-Raw: untouched mono dry vocal summed directly onto BGM
-    v_raw = v_dry.unsqueeze(1).expand(-1, 2, -1)
-    g_raw = torch.ones((bsz,), device=v_dry.device, dtype=torch.float32)
-    anchors["raw_dry_sum"] = {
-        "mix": b_st + v_raw,
-        "vocal": v_raw,
-        "gain_lin": g_raw,
-        "gain_db": torch.zeros_like(g_raw),
-    }
-
-    # 2. Anchor-Blind-LUFS: strictly blind VAD K-weighted active RMS static gain balance
-    #    Uses purely relative frame-energy quantiles so scaling vocal_dry by any constant c > 0
-    #    leaves the active mask invariant and produces bit-identical output (within safety rails).
-    v_kw = k_weight_48k(v_dry)  # (B, N)
-    b_kw = k_weight_48k(b_st)   # (B, 2, N)
+    v_kw = k_weight_48k(v_dry)
+    b_kw = k_weight_48k(b_st)
     frame_len = max(1, int(round(0.020 * float(sample_rate_hz))))
     n_frames = n_samples // frame_len
     if n_frames >= 1:
@@ -239,16 +224,60 @@ def compute_anchor_mixes(
     b_mask = (b_frm >= (0.18 * b_q75)).float()
     rms_b_act = torch.sqrt((b_frm.square() * b_mask).sum(dim=-1) / b_mask.sum(dim=-1).clamp_min(1.0))
 
-    target_ratio = 10.0 ** (float(blind_vocal_to_bgm_db) / 20.0)
-    min_gain = 10.0 ** (-30.0 / 20.0)
-    max_gain = 10.0 ** (30.0 / 20.0)
+    target_ratio = 10.0 ** (float(target_db) / 20.0)
+    min_gain = 10.0 ** (-40.0 / 20.0)
+    max_gain = 10.0 ** (40.0 / 20.0)
     valid_v = (v_q90.squeeze(-1) > 1e-8) & (rms_v_act > 1e-12) & (rms_b_act > 1e-12)
-    g_blind = torch.where(
+    g_pre = torch.where(
         valid_v,
         ((rms_b_act * target_ratio) / rms_v_act.clamp_min(1e-12)).clamp(min_gain, max_gain),
         torch.ones_like(rms_v_act),
     )
-    v_blind = (v_dry * g_blind.unsqueeze(-1)).unsqueeze(1).expand(-1, 2, -1)
+    v_anchored = v_dry * g_pre.unsqueeze(-1)
+    if unbatched:
+        return v_anchored[0], g_pre[0]
+    return v_anchored, g_pre
+
+
+def compute_anchor_mixes(
+    vocal_dry: torch.Tensor,
+    bgm_stereo: torch.Tensor,
+    vocal_target: torch.Tensor | None = None,
+    sample_rate_hz: int = 48_000,
+    blind_vocal_to_bgm_db: float = DEFAULT_BLIND_VOCAL_TO_BGM_DB,
+) -> dict[str, dict[str, torch.Tensor]]:
+    """Constructs the three standardized static-gain Baseline Anchors (`Issue #8`).
+
+    Args:
+      vocal_dry: `(B, N)` mono dry vocal stem.
+      bgm_stereo: `(B, 2, N)` stereo accompaniment stem.
+      vocal_target: optional `(B, 2, N)` or `(B, N)` ground-truth reference vocal stem
+        (used ONLY by `oracle_gain_sum`; never read by `raw_dry_sum` or `blind_lufs_sum`).
+    """
+    if vocal_dry.ndim != 2 or bgm_stereo.ndim != 3:
+        raise ValueError(
+            f"Expected vocal_dry (B, N) and bgm_stereo (B, 2, N), got {tuple(vocal_dry.shape)} and {tuple(bgm_stereo.shape)}"
+        )
+    bsz, _ = vocal_dry.shape
+    v_dry = vocal_dry.float()
+    b_st = bgm_stereo.float()
+    anchors: dict[str, dict[str, torch.Tensor]] = {}
+
+    # 1. Anchor-Raw: untouched mono dry vocal summed directly onto BGM
+    v_raw = v_dry.unsqueeze(1).expand(-1, 2, -1)
+    g_raw = torch.ones((bsz,), device=v_dry.device, dtype=torch.float32)
+    anchors["raw_dry_sum"] = {
+        "mix": b_st + v_raw,
+        "vocal": v_raw,
+        "gain_lin": g_raw,
+        "gain_db": torch.zeros_like(g_raw),
+    }
+
+    # 2. Anchor-Blind-LUFS: strictly blind VAD K-weighted active RMS static gain balance
+    v_blind_mono, g_blind = apply_vocal_pre_anchor(
+        v_dry, b_st, sample_rate_hz=sample_rate_hz, target_db=blind_vocal_to_bgm_db
+    )
+    v_blind = v_blind_mono.unsqueeze(1).expand(-1, 2, -1)
     anchors["blind_lufs_sum"] = {
         "mix": b_st + v_blind,
         "vocal": v_blind,
@@ -485,10 +514,23 @@ def infer_voxglue_batch(
     bgm_stereo: torch.Tensor,
     cfg: VoxGlueConfig,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    """Runs deterministic eval inference matching `train_v3.py` (soft MoE routing when `infer_moe_tau > 0`)."""
-    features = extractor.extract(vocal_dry, bgm_stereo)
+    """Runs deterministic eval inference matching `train_v3.py` (with v4.1 blind pre-anchor when enabled)."""
+    if cfg.audio.pre_anchor_vocal_lufs:
+        vocal_in, _ = apply_vocal_pre_anchor(
+            vocal_dry,
+            bgm_stereo,
+            sample_rate_hz=cfg.audio.sample_rate_hz,
+            target_db=cfg.audio.pre_anchor_target_db,
+        )
+    else:
+        vocal_in = vocal_dry
+    features = extractor.extract(vocal_in, bgm_stereo)
     pi: torch.Tensor | None = None
-    if hasattr(model, "_forward_core"):
+    if hasattr(model, "forward_routed"):
+        r_db, e_db, c_db, g_p, r_aux = model.forward_routed(features, tau=cfg.model.infer_moe_tau)
+        pi = r_aux["pi_dyn_bar"]
+        model._last_routing_aux = r_aux  # type: ignore[attr-defined]
+    elif hasattr(model, "_forward_core"):
         router_logits, pi, r_all, e_all, c_all, g_all = model._forward_core(features)
         if cfg.model.infer_moe_tau > 0.0:
             w_inf = torch.softmax(router_logits / float(cfg.model.infer_moe_tau), dim=-1).to(dtype=r_all.dtype)
@@ -507,7 +549,7 @@ def infer_voxglue_batch(
         r_db, e_db, c_db, g_p = model(features)
 
     mix_pred, voc_wet, _ = console(
-        vocal_dry.float(), bgm_stereo.float(), r_db.float(), e_db.float(), c_db.float(), g_p.float()
+        vocal_in.float(), bgm_stereo.float(), r_db.float(), e_db.float(), c_db.float(), g_p.float()
     )
     return mix_pred, voc_wet, r_db, e_db, c_db, g_p, pi
 
@@ -537,21 +579,14 @@ def evaluate_validation_anchors(
         if device.type == "cuda":
             torch.cuda.manual_seed_all(seed)
         for batch in val_loader:
-            v_mono = batch["vocal_mono"].to(device, non_blocking=True)
-            v_tgt = batch["vocal_stereo"].to(device, non_blocking=True)
-            bgm_st = batch["bgm_stereo"].to(device, non_blocking=True)
-            mix_tgt = batch["mix_stereo"].to(device, non_blocking=True)
-
-            if gpu_varispeed:
-                v_mono, v_tgt, bgm_st, mix_tgt = apply_covariant_varispeed_batch(
-                    v_mono,
-                    v_tgt,
-                    bgm_st,
-                    mix_tgt,
-                    max_semitones=0.0,
-                    target_samples=cfg.audio.window_samples,
-                    deterministic=True,
-                )
+            v_mono, v_tgt, bgm_st, mix_tgt = unpack_audio_batch_on_device(
+                batch,
+                device,
+                max_semitones=0.0,
+                target_samples=cfg.audio.window_samples,
+                deterministic=True,
+                gpu_varispeed=gpu_varispeed,
+            )
 
             vocal_dry = val_degrader(v_mono)
             bsz = int(vocal_dry.shape[0])
@@ -631,21 +666,14 @@ def evaluate_level_invariance(
             if device.type == "cuda":
                 torch.cuda.manual_seed_all(seed)
             for batch in val_loader:
-                v_mono = batch["vocal_mono"].to(device, non_blocking=True)
-                v_tgt = batch["vocal_stereo"].to(device, non_blocking=True)
-                bgm_st = batch["bgm_stereo"].to(device, non_blocking=True)
-                mix_tgt = batch["mix_stereo"].to(device, non_blocking=True)
-
-                if gpu_varispeed:
-                    v_mono, v_tgt, bgm_st, mix_tgt = apply_covariant_varispeed_batch(
-                        v_mono,
-                        v_tgt,
-                        bgm_st,
-                        mix_tgt,
-                        max_semitones=0.0,
-                        target_samples=cfg.audio.window_samples,
-                        deterministic=True,
-                    )
+                v_mono, v_tgt, bgm_st, mix_tgt = unpack_audio_batch_on_device(
+                    batch,
+                    device,
+                    max_semitones=0.0,
+                    target_samples=cfg.audio.window_samples,
+                    deterministic=True,
+                    gpu_varispeed=gpu_varispeed,
+                )
 
                 vocal_dry = val_degrader(v_mono) * scale
                 bsz = int(vocal_dry.shape[0])
@@ -733,6 +761,7 @@ def evaluate_checkpoint_benchmark(
         deterministic=True,
         max_cached_shards=1,
         defer_varispeed_to_device=gpu_varispeed,
+        defer_stem_derivation=gpu_varispeed,
     )
     val_loader = DataLoader(
         val_ds,
@@ -771,6 +800,9 @@ def evaluate_checkpoint_benchmark(
     sr = cfg.audio.sample_rate_hz
     vg_totals: dict[str, float] = {}
     pi_acc = [0.0] * cfg.model.num_experts
+    space_pi_acc = [0.0] * cfg.model.num_space_experts
+    dyn_tv_acc = 0.0
+    has_factored = hasattr(model, "forward_routed")
     g_acc: dict[str, float] = {}
     rider_std_acc = 0.0
     bgm_cut_mean_acc = 0.0
@@ -784,21 +816,14 @@ def evaluate_checkpoint_benchmark(
         if device.type == "cuda":
             torch.cuda.manual_seed_all(seed)
         for batch_idx, batch in enumerate(val_loader):
-            v_mono = batch["vocal_mono"].to(device, non_blocking=True)
-            v_tgt = batch["vocal_stereo"].to(device, non_blocking=True)
-            bgm_st = batch["bgm_stereo"].to(device, non_blocking=True)
-            mix_tgt = batch["mix_stereo"].to(device, non_blocking=True)
-
-            if gpu_varispeed:
-                v_mono, v_tgt, bgm_st, mix_tgt = apply_covariant_varispeed_batch(
-                    v_mono,
-                    v_tgt,
-                    bgm_st,
-                    mix_tgt,
-                    max_semitones=0.0,
-                    target_samples=cfg.audio.window_samples,
-                    deterministic=True,
-                )
+            v_mono, v_tgt, bgm_st, mix_tgt = unpack_audio_batch_on_device(
+                batch,
+                device,
+                max_semitones=0.0,
+                target_samples=cfg.audio.window_samples,
+                deterministic=True,
+                gpu_varispeed=gpu_varispeed,
+            )
 
             vocal_dry = val_degrader(v_mono)
             bsz = int(vocal_dry.shape[0])
@@ -813,8 +838,16 @@ def evaluate_checkpoint_benchmark(
                 mean_pi = pi.mean(dim=0)
                 for mi in range(cfg.model.num_experts):
                     pi_acc[mi] += float(mean_pi[mi].item()) * bsz
+            if has_factored and hasattr(model, "_last_routing_aux"):
+                r_aux = getattr(model, "_last_routing_aux")
+                mean_sp = r_aux["pi_space"].mean(dim=0)
+                for si in range(cfg.model.num_space_experts):
+                    space_pi_acc[si] += float(mean_sp[si].item()) * bsz
+                pi_eq = r_aux["pi_dyn_eq"]
+                if pi_eq.shape[1] > 1:
+                    dyn_tv_acc += float((pi_eq[:, 1:, :] - pi_eq[:, :-1, :]).abs().sum(dim=-1).mean().item()) * bsz
 
-            dec = decode_global_params(g_p)
+            dec = decode_global_params(g_p, vocal_gain_max_db=cfg.model.vocal_gain_max_db)
             for dk, dv in dec.items():
                 g_acc[dk] = g_acc.get(dk, 0.0) + float(dv.mean().item()) * bsz
             rider_std_acc += float(r_db.std(dim=1).mean().item()) * bsz
@@ -845,6 +878,8 @@ def evaluate_checkpoint_benchmark(
     dsp_telemetry["rider_std_db"] = round(rider_std_acc / denom, 4)
     dsp_telemetry["bgm_mid_cut_mean_db"] = round(bgm_cut_mean_acc / denom, 4)
     expert_pi = [round(x / denom, 4) for x in pi_acc] if any(x > 0.0 for x in pi_acc) else []
+    space_pi = [round(x / denom, 4) for x in space_pi_acc] if (has_factored and any(x > 0.0 for x in space_pi_acc)) else []
+    dyn_tv_mean = round(dyn_tv_acc / denom, 4) if has_factored else None
 
     deltas = {
         "vs_raw_dry_sum": _compute_delta_vs_anchor(voxglue_metrics, anchors["raw_dry_sum"]),
@@ -886,6 +921,8 @@ def evaluate_checkpoint_benchmark(
         "voxglue": voxglue_metrics,
         "deltas": deltas,
         "expert_pi": expert_pi,
+        "space_pi": space_pi,
+        "dyn_tv_mean": dyn_tv_mean,
         "dsp_telemetry": dsp_telemetry,
         "level_invariance": level_sweep,
         "exported_previews": exported_previews,
@@ -958,15 +995,28 @@ def format_benchmark_markdown(reports: dict[str, Any] | list[dict[str, Any]]) ->
 
         tel = rep.get("dsp_telemetry", {})
         if tel:
+            nl_extra = ""
+            if "exciter_drive" in tel:
+                nl_extra = (
+                    f", `exciter={tel.get('exciter_drive', 0):.3f}`, "
+                    f"`transient={tel.get('transient_punch', 0):+.3f}`, "
+                    f"`deess_str={tel.get('deess_strength', 1.0):.2f}x`"
+                )
             lines.append(
                 f"- **DSP Telemetry**: `vocal_gain={tel.get('vocal_gain_db', 0):+.2f} dB`, "
                 f"`comp_thresh={tel.get('comp_thresh_db', 0):.1f} dB`, `comp_ratio={tel.get('comp_ratio', 0):.2f}:1`, "
                 f"`er_send={tel.get('er_send', 0):.3f}`, `reverb_send={tel.get('reverb_send', 0):.3f}`, "
                 f"`rt60={tel.get('reverb_rt60_s', 0):.2f}s`, `rider_std={tel.get('rider_std_db', 0):.2f} dB`, "
-                f"`bgm_mid_cut={tel.get('bgm_mid_cut_mean_db', 0):.2f} dB`"
+                f"`bgm_mid_cut={tel.get('bgm_mid_cut_mean_db', 0):.2f} dB`{nl_extra}"
             )
         if rep.get("expert_pi"):
-            lines.append(f"- **MoE Routing π**: `{rep['expert_pi']}`")
+            if rep.get("space_pi"):
+                lines.append(
+                    f"- **Factored MoE Routing**: `dyn_pi={rep['expert_pi']}`, "
+                    f"`space_pi={rep['space_pi']}`, `dyn_tv={rep.get('dyn_tv_mean', 0):.4f}`"
+                )
+            else:
+                lines.append(f"- **MoE Routing π**: `{rep['expert_pi']}`")
 
         li = rep.get("level_invariance")
         if li:

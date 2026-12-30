@@ -37,9 +37,12 @@ def main() -> None:
     parser.add_argument("--save-dir", type=str, default="/content/drive/MyDrive/VoxGlue/runs/dfnet3_v3")
     parser.add_argument("--local-work-dir", type=str, default="/content/runs_cache/dfnet3_v3")
     parser.add_argument("--cache-dir", type=str, default="/content/voxglue_cache")
-    parser.add_argument("--max-jamendo-tracks", type=int, default=1250)
-    parser.add_argument("--max-fma-candidates", type=int, default=450)
-    parser.add_argument("--target-pseudo-accepted", type=int, default=1400)
+    parser.add_argument("--max-rawstems-songs", type=int, default=200)
+    parser.add_argument("--max-gtsinger-groups", type=int, default=160)
+    parser.add_argument("--max-jamendo-tracks", type=int, default=3200)
+    parser.add_argument("--max-fma-candidates", type=int, default=600)
+    parser.add_argument("--target-pseudo-accepted", type=int, default=3050)
+    parser.add_argument("--jamendo-start-chunk", type=int, default=None)
     parser.add_argument("--skip-corpus-build", action="store_true")
     parser.add_argument("--corpus-only", action="store_true")
     args = parser.parse_args()
@@ -52,9 +55,12 @@ def main() -> None:
             corpus_drive_dir=Path(args.corpus_drive_dir),
             local_work_dir=Path(args.local_corpus_dir),
             cache_dir=Path(args.cache_dir),
+            max_rawstems_songs=args.max_rawstems_songs,
+            max_gtsinger_groups=args.max_gtsinger_groups,
             max_jamendo_tracks=args.max_jamendo_tracks,
             max_fma_candidates=args.max_fma_candidates,
             target_pseudo_accepted=args.target_pseudo_accepted,
+            jamendo_start_chunk=args.jamendo_start_chunk,
             device="cuda",
         )
 

@@ -30,6 +30,7 @@ class DryVocalDegrader(nn.Module):
         hop_length: int = 512,
         profile: str = "general",
         offset_span_db: float | None = None,
+        phrase_step_db: float = 0.0,
     ) -> None:
         super().__init__()
         if profile not in ("general", "dfnet3"):
@@ -39,6 +40,7 @@ class DryVocalDegrader(nn.Module):
         self.hop_length = hop_length
         self.profile = profile
         self.offset_span_db = offset_span_db
+        self.phrase_step_db = float(phrase_step_db)
         freqs = torch.linspace(0.0, float(sample_rate_hz) * 0.5, n_fft // 2 + 1)
         self.register_buffer("freqs", freqs, persistent=False)
         self.register_buffer(
@@ -77,6 +79,28 @@ class DryVocalDegrader(nn.Module):
             0.65 * torch.sin(2.0 * math.pi * freq1 * t + phase1)
             + 0.35 * torch.sin(2.0 * math.pi * freq2 * t + phase2)
         )
+        if self.phrase_step_db > 0.0:
+            # v4.1: piecewise-smooth zero-mean phrase step dynamics (quiet verse <-> loud belt)
+            n_coarse = 200
+            splits = torch.sort(torch.randint(25, 175, (bsz, 3), device=device), dim=-1).values
+            g_idx = torch.arange(n_coarse, device=device).unsqueeze(0)
+            seg_id = (
+                (g_idx >= splits[:, 0:1]).long()
+                + (g_idx >= splits[:, 1:2]).long()
+                + (g_idx >= splits[:, 2:3]).long()
+            )
+            seg_vals = torch.empty((bsz, 4), device=device, dtype=dtype).uniform_(
+                -self.phrase_step_db, self.phrase_step_db
+            )
+            coarse = torch.gather(seg_vals, dim=1, index=seg_id)
+            coarse = coarse - coarse.mean(dim=-1, keepdim=True)
+            coarse_sm = F.avg_pool1d(
+                F.pad(coarse.unsqueeze(1), (2, 2), mode="replicate"), kernel_size=5, stride=1
+            )
+            step_audio = F.interpolate(
+                coarse_sm, size=n_samples, mode="linear", align_corners=True
+            ).squeeze(1)
+            drift_db = drift_db + step_audio
         x = x * torch.pow(10.0, drift_db / 20.0)
 
         # 2. Spectral tilt perturbation (gentler for dfnet3 since pre-DFNet3 capture already applied mic coloration)
@@ -224,6 +248,7 @@ def apply_bgm_mid_masking_aug(
     max_boost_db: float,
     prob: float = 0.30,
     return_target: bool = False,
+    linear_eq_only: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Applies vocal-activity-gated minimum-phase Mid-presence congestion to `bgm_stereo`.
 
@@ -280,7 +305,7 @@ def apply_bgm_mid_masking_aug(
         hop_length=hop_eq,
     )
     # Mild low-crest karaoke density cue on Mid ONLY during active singing (preserving RMS anchor)
-    if int(getattr(console, "console_version", 1)) >= 4:
+    if not linear_eq_only and int(getattr(console, "console_version", 1)) >= 4:
         mid_rms = bgm_mid_boosted.float().square().mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-4)
         drive = 1.65 / (mid_rms * 3.2).clamp_min(1e-3)
         comp_mid = torch.tanh(bgm_mid_boosted.float() * drive) / drive
@@ -429,9 +454,8 @@ def apply_covariant_varispeed_batch(
         ],
         dim=1,
     )  # (B, 7, L)
-    if stacked.dtype == torch.int16:
-        stacked = stacked.to(torch.float32) * (1.0 / 32767.0)
-    else:
+    is_i16 = stacked.dtype == torch.int16
+    if not is_i16:
         stacked = stacked.float()
 
     device = stacked.device
@@ -447,6 +471,8 @@ def apply_covariant_varispeed_batch(
             ).to(torch.long).clamp(0, max_off)
             idx = starts + torch.arange(target_samples, device=device, dtype=torch.long).unsqueeze(0)
             out = torch.gather(stacked, dim=2, index=idx.unsqueeze(1).expand(bsz, 7, target_samples))
+        if is_i16:
+            out = out.to(torch.float32).mul_(1.0 / 32767.0)
         return out[:, 0, :], out[:, 1:3, :], out[:, 3:5, :], out[:, 5:7, :]
 
     u = torch.rand((bsz,), device=device, dtype=torch.float32, generator=rng)
@@ -468,6 +494,7 @@ def apply_covariant_varispeed_batch(
 
     out = torch.empty((bsz, 7, target_samples), device=device, dtype=torch.float32)
     start_i = start.to(torch.long).unsqueeze(1)  # (B, 1)
+    i16_scale = 1.0 / 32767.0
     step = 65_536
     for s0 in range(0, target_samples, step):
         s1 = min(target_samples, s0 + step)
@@ -484,9 +511,95 @@ def apply_covariant_varispeed_batch(
         win = 0.5 * (1.0 + torch.cos(math.pi * dt / float(half_taps))) * (dt.abs() <= float(half_taps))
         w = sinc * win
         w = w / w.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+        if is_i16:
+            w = w * i16_scale
 
         idx_flat = idx.reshape(bsz, 1, clen * two_k).expand(bsz, 7, clen * two_k)
         gathered = torch.gather(stacked, dim=2, index=idx_flat).view(bsz, 7, clen, two_k)
+        if is_i16:
+            gathered = gathered.to(torch.float32)
         out[:, :, s0:s1] = (gathered * w.unsqueeze(1)).sum(dim=-1)
 
     return out[:, 0, :], out[:, 1:3, :], out[:, 3:5, :], out[:, 5:7, :]
+
+
+@torch.no_grad()
+def unpack_audio_batch_on_device(
+    batch: dict[str, Any],
+    device: torch.device,
+    *,
+    max_semitones: float,
+    target_samples: int,
+    deterministic: bool = False,
+    gpu_varispeed: bool = True,
+    rng: torch.Generator | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Transfers compact `int16` audio batch to `device`, derives omitted stems, and casts on GPU."""
+    v_mono = batch["vocal_mono"]
+    v_tgt = batch["vocal_stereo"]
+    bgm_st = batch["bgm_stereo"]
+    mix_tgt = batch["mix_stereo"]
+
+    if v_mono.device != device:
+        v_mono = v_mono.to(device, non_blocking=True)
+    if v_tgt.device != device:
+        v_tgt = v_tgt.to(device, non_blocking=True)
+    if bgm_st.device != device:
+        bgm_st = bgm_st.to(device, non_blocking=True)
+    if mix_tgt.device != device:
+        mix_tgt = mix_tgt.to(device, non_blocking=True)
+
+    derive_voc = batch.get("derive_voc_mono")
+    has_derive_voc = batch.get("_has_derive_voc")
+    if derive_voc is not None:
+        if has_derive_voc is None:
+            has_derive_voc = bool(derive_voc.any().item())
+        if has_derive_voc and v_tgt.dtype == torch.int16:
+            dv_mask = (
+                derive_voc
+                if derive_voc.device == device
+                else derive_voc.to(device, non_blocking=True)
+            ).unsqueeze(-1)
+            derived_v = ((v_tgt[:, 0].to(torch.int32) + v_tgt[:, 1].to(torch.int32)) >> 1).to(
+                torch.int16
+            )
+            v_mono = torch.where(dv_mask, derived_v, v_mono)
+
+    derive_mix = batch.get("derive_mix")
+    has_derive_mix = batch.get("_has_derive_mix")
+    if derive_mix is not None:
+        if has_derive_mix is None:
+            has_derive_mix = bool(derive_mix.any().item())
+        if has_derive_mix and bgm_st.dtype == torch.int16:
+            dm_mask = (
+                derive_mix
+                if derive_mix.device == device
+                else derive_mix.to(device, non_blocking=True)
+            ).view(-1, 1, 1)
+            derived_m = (bgm_st.to(torch.int32) + v_tgt.to(torch.int32)).clamp_(
+                -32767, 32767
+            ).to(torch.int16)
+            mix_tgt = torch.where(dm_mask, derived_m, mix_tgt)
+
+    if gpu_varispeed:
+        return apply_covariant_varispeed_batch(
+            v_mono,
+            v_tgt,
+            bgm_st,
+            mix_tgt,
+            max_semitones=max_semitones,
+            target_samples=target_samples,
+            deterministic=deterministic,
+            rng=rng,
+        )
+
+    i16_scale = 1.0 / 32767.0
+    if v_mono.dtype == torch.int16:
+        v_mono = v_mono.to(torch.float32).mul_(i16_scale)
+    if v_tgt.dtype == torch.int16:
+        v_tgt = v_tgt.to(torch.float32).mul_(i16_scale)
+    if bgm_st.dtype == torch.int16:
+        bgm_st = bgm_st.to(torch.float32).mul_(i16_scale)
+    if mix_tgt.dtype == torch.int16:
+        mix_tgt = mix_tgt.to(torch.float32).mul_(i16_scale)
+    return v_mono, v_tgt, bgm_st, mix_tgt
