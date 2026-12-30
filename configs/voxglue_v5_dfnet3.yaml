@@ -96,12 +96,12 @@ training:
   lr: 2.5e-4
   new_params_lr_mult: 1.0
   weight_decay: 2.0e-4
-  epochs: 24
-  stage2_true_stem_epochs: 8
+  epochs: 48
+  stage2_true_stem_epochs: 12
   stage2_repeats_per_epoch: 4
   stage2_replay_ratio: 0.25
   stage2_lr_scale: 0.15
-  ema_decay: 0.995
+  ema_decay: 0.9965
   true_stem_ratio: 0.32
   studio_fx_ratio: 0.18
   moe_tau_start: 0.60
