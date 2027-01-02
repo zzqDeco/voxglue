@@ -1,63 +1,95 @@
 # VoxGlue
 
-**VoxGlue** is a standalone, differentiable neural automatic mixing controller (`~9.9M` parameters in `v5.0`) that learns how to balance, dynamically equalize, pocket-carve, compress, restore air/transients, and spatialize singing vocal and accompaniment stems at `48 kHz`.
+**VoxGlue** is a differentiable neural automatic mixing controller for singing vocal and accompaniment stems. Rather than generating audio waveforms through a black-box synthesis network, VoxGlue predicts bounded, physically interpretable mixing automation curves at 50 Hz that drive a lossless parametric mixing console—`DiffVoxConsole v5` during end-to-end training and a 64-bit native DSP chain at deployment.
 
-Instead of generating raw black-box audio waveforms, `VoxGlueFactoredMoENet` predicts bounded physical mixing automation curves at `50 Hz`, which are applied losslessly through a differentiable DSP mixing console (`DiffVoxConsole v5` during training, host-app 64-bit DSP during deployment).
+[Source License (`Apache-2.0`)](LICENSE) · [Pretrained Weights Policy (`CC BY-NC-SA 4.0`)](WEIGHTS_LICENSE.md) · [Contributing Guide](CONTRIBUTING.md)
 
-## Licensing (Dual License)
+---
 
-- **Source Code:** [Apache-2.0](LICENSE)
-- **Pretrained Weights / Exported Packs:** [CC BY-NC-SA 4.0](WEIGHTS_LICENSE.md) when trained on `MUSDB18`, `MUSDB18-HQ`, `MoisesDB`, or `MedleyDB` (non-commercial research use only, preserve attribution, never commit weights to Git).
+## Overview and Design Principles
 
-## VoxGlue v5.0 Architecture (`v5_factored_moe`, `~9.9M` params)
+- **Glass-Box Physical Console Control** — Predicts time-varying vocal fader riding, 12-band dynamic vocal equalization, Mid-channel accompaniment pocket carving, dynamics compression, harmonic air excitation, transient shaping, split-band de-essing, and stereo room/reverb parameters without introducing generative phase artifacts or lyric distortion.
+- **Wide-Range Input Level Invariance (`±30 dB`)** — Pre-anchors dry vocal loudness via blind K-weighted relative calibration (`-1.5 dB` anchor against accompaniment) paired with strictly scale-covariant nonlinear DSP stages, maintaining `0.055 dB` vocal output LUFS spread across a `24 dB` (`±12 dB`) input gain sweep.
+- **Dual Vocal Profile Specialization** — Provides dedicated configuration profiles for clean studio/cardioid dry vocals (`general`) and neural noise-suppressed mobile/room recordings (`dfnet3`, paired with DeepFilterNet3 preprocessing).
+- **Static-Graph On-Device Deployment** — Replaces dynamic resize operators with fixed-matrix linear interpolation so exported graphs run deterministically on **ONNX Runtime (`opset 17`)** and **Apple 27 `CoreAI` FP16 (`.aimodel`, ANE/GPU)**.
 
-- **Input (`50 Hz`, fixed `10.0 s` window):** `[B, 500, 171]` (blind K-weighted vocal pre-anchored at `-1.5 dB` relative to BGM for `±30 dB` input level invariance)
-  - Dry vocal `V_dry` (`71` dims): 64 ERB log-power bands, RMS, crest factor, subharmonic log-F0, voicing confidence, sibilance ratio, active `v_p90` anchor, and relative level `v_rel`.
-  - Accompaniment `B_inst` (`100` dims): 48 Mid ERB bands, 48 Side ERB bands, `b_mid_rms`, crest factor, `b_side_rms`, and `b_rel_p75`.
-- **Orthogonal Factored MoE (`K_dyn=4 ⊥ K_space=4` -> 16 combinations):**
-  - Shared dual-stream 2D-TF frontend + 5 Conformer-TCN blocks with mid-network cross-attention.
-  - **Phrase-rate (`2.5 Hz`) Time-Varying Soft Router (`Π_dyn(t)`)** for 4 Dynamics/EQ/Carving/Nonlinear experts, upsampled to `50 Hz` via a static `(500, 25)` linear interpolation `MatMul` (zero dynamic `Resize` ops — CoreAI ANE FP16 & ONNX opset 17 safe).
-  - **Orthogonal Window-Level Space Router (`Π_space`)** decoupled from vocal level placement for 4 Room/Reverb experts.
-- **Console v5 Nonlinear Physical Modules (all `±30 dB` scale-covariant):**
-  1. `2.8 kHz+` asymmetric even+odd tube/tape harmonic air exciter (`exciter_drive`)
-  2. `5 ms / 55 ms` differential-envelope transient designer (`transient_punch`)
-  3. Neural-steered dynamic `5.2 kHz` Blackman-sinc split-band de-esser (`deess_strength`)
-- **Outputs:**
-  - `rider_db`: `(B, 500, 1)` in `[-6, +6] dB` (fast voiced-gated syllable rider + slow `2.5 Hz` phrase offset `±2.0 dB`)
-  - `vocal_eq_db`: `(B, 25, 12)` in `[-8, +8] dB` (`0.4 s` slow frames, 12 bands `80 Hz – 14 kHz`)
-  - `bgm_mid_cut_db`: `(B, 500, 8)` in `[0, 4.5] dB` (Mid-only dynamic pocket carving, Side preserved)
-  - `global_params`: `(B, 13)` normalized `[0, 1]` (track gains, compressor parameters, ER/reverb send, RT60, damping ratio, `exciter_drive`, `transient_punch`, `deess_strength`)
+## Model Architecture (`VoxGlue v5.0`, `VoxGlueFactoredMoENet`)
 
-## Generations & Issue #8 Benchmark (200 Tracks, `seed=20261224`)
+`VoxGlueFactoredMoENet` (`configs/voxglue_v5_general.yaml`, `configs/voxglue_v5_dfnet3.yaml`, ~9.9M parameters) processes fixed `10.0 s` (`500`-frame at `50 Hz`) stereo-aware spectral windows:
 
-| Generation / Profile | Pack ID | Architecture | Config | `general` Loss ↓ | `dfnet3` Loss ↓ |
+1. **171-Dimensional Dual-Stream Frontend (`[B, 500, 171]`)**:
+   - **Dry Vocal Stream (`71` dims)** — 64 ERB log-power bands, broadband RMS, crest factor, subharmonic-aware log-F0, voicing confidence, sibilance ratio, active `v_p90` loudness anchor, and relative vocal-to-accompaniment level.
+   - **Accompaniment Stream (`100` dims)** — 48 Mid-channel ERB bands, 48 Side-channel ERB bands, Mid/Side broadband RMS, Mid crest factor, and `b_rel_p75` accompaniment anchor.
+2. **Orthogonal Factored Mixture-of-Experts (`K_dyn = 4 ⊥ K_space = 4`)**:
+   - Shared dual-stream 2D time-frequency convolutional stem followed by five Conformer-TCN blocks with mid-network cross-attention between vocal and accompaniment representations.
+   - **Phrase-Rate Dynamics Router (`Π_dyn(t)`, `2.5 Hz`)** — Time-varying soft routing across four Dynamics/EQ/Carving/Nonlinear experts, upsampled to `50 Hz` via a static `(500, 25)` linear interpolation matrix multiplication.
+   - **Window-Level Spatial Router (`Π_space`)** — Orthogonally decoupled from vocal gain placement to route across four acoustic room and algorithmic reverb experts.
+3. **Scale-Covariant Differentiable Console (`DiffVoxConsole v5`)**:
+   - `2.8 kHz+` asymmetric even- and odd-harmonic tube/tape air exciter (`exciter_drive`).
+   - `5 ms / 55 ms` differential-envelope transient designer (`transient_punch`).
+   - Neural-steered `5.2 kHz` Blackman-sinc split-band dynamic de-esser (`deess_strength`).
+   - Mid-only accompaniment spectral pocket carving (preserving stereo Side width), dynamic vocal EQ, compression, early reflections, and damped late reverberation.
+
+## Runtime I/O Contract
+
+| Tensor | Role | Shape | Range / Units | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `features` | Input | `[B, 500, 171]` | `float32` (50 Hz, 10.0 s) | Concatenated 71-dim dry vocal and 100-dim Mid/Side accompaniment features |
+| `rider_db` | Output | `[B, 500, 1]` | `[-6.0, +6.0]` dB | Voiced-gated syllable fader rider combined with `2.5 Hz` phrase-level offset |
+| `vocal_eq_db` | Output | `[B, 25, 12]` | `[-8.0, +8.0]` dB | `0.4 s` frame-rate 12-band parametric vocal equalization (`80 Hz – 14 kHz`) |
+| `bgm_mid_cut_db` | Output | `[B, 500, 8]` | `[0.0, 4.5]` dB | Mid-channel dynamic accompaniment pocket carving across 8 vocal-presence bands |
+| `global_params` | Output | `[B, 13]` | `[0.0, 1.0]` normalized | Track gains, compressor ratios/thresholds, ER/reverb sends, RT60, damping, `exciter_drive`, `transient_punch`, and `deess_strength` |
+
+## Evaluation Summary (200-Track Held-Out Multi-Anchor Benchmark)
+
+Evaluated across 200 held-out multitrack test mixtures (`seed = 20261224`) under both clean (`general`) and DeepFilterNet3-processed (`dfnet3`) vocal conditions:
+
+| Model Profile | Pack Identifier | Architecture | Configuration | `general` Loss (↓) | `dfnet3` Loss (↓) |
 | :--- | :--- | :--- | :--- | ---: | ---: |
-| **v1 General Baseline** | `mix-voxglue-v1` | `1.76M` single-head (`200d` + `V_ref`) | `configs/voxglue_v1.yaml` | — | — |
-| **v2 DFNet3 Baseline** | `mix-voxglue-dfnet3-v2` | `1.76M` single-head + covariant scaling | `configs/voxglue_dfnet3_v2.yaml` | — | — |
-| **v3 Base MoE** | `mix-voxglue-*-v3` | `~9.0M` `134d` 2D-TF + `M=4` Soft-EM MoE | `configs/voxglue_v3_*.yaml` | — | — |
-| **v4.2_full** | `mix-voxglue-*-v4` | `171d` + masking skip + voiced rider + Stage-2 | `configs/voxglue_v4_2_*.yaml` | `1.2270` | `1.9473` |
-| **v4.3** | `mix-voxglue-*-v4` | `active_v_p90` + 5-tap LPF + Blackman de-esser + EMA | `configs/voxglue_v4_3_*.yaml` | `1.2222` | `1.9417` |
-| **v5.0 (`v5_32ep_warm`)** | `mix-voxglue-*-v4` | `~9.9M` `v5_factored_moe` (warm from `v4.3`) | `configs/experiments/v5_32ep_warm_v43.yaml` | `1.2132` | `1.9006` |
-| **v5.0 (`general` shipped 🏆)** | `mix-voxglue-v4` | `~9.9M` `v5_factored_moe` (`24 S1 + 8 S2`, scratch, Ep 28) | `configs/voxglue_v5_general.yaml` | **`1.2127`** | `1.9147` |
-| **v5.0 (`dfnet3` shipped 🏆)** | `mix-voxglue-dfnet3-v4` | `~9.9M` `v5_factored_moe` (`48 S1 + 12 S2`, scratch, Ep 49) | `configs/voxglue_v5_dfnet3.yaml` | `1.2231` | **`1.8906`** |
+| `v4.2` | `mix-voxglue-*-v4` | `171d` Soft-EM MoE + voiced rider | `configs/voxglue_v4_2_*.yaml` | `1.2270` | `1.9473` |
+| `v4.3` | `mix-voxglue-*-v4` | `active_v_p90` + Blackman de-esser + EMA | `configs/voxglue_v4_3_*.yaml` | `1.2222` | `1.9417` |
+| **`v5.0` (`general`)** | `mix-voxglue-v4` | `~9.9M` Factored MoE + Console v5 | `configs/voxglue_v5_general.yaml` | **`1.2127`** | `1.9147` |
+| **`v5.0` (`dfnet3`)** | `mix-voxglue-dfnet3-v4` | `~9.9M` Factored MoE + Console v5 | `configs/voxglue_v5_dfnet3.yaml` | `1.2231` | **`1.8906`** |
 
-- **`dfnet3` v5.0 (60-epoch scratch, Ep 49)** improves `-0.0510` over `v4.3` and achieves **`0.055 dB`** vocal output LUFS spread across a `±12 dB` (`24 dB`) input level sweep (`max drift = 0.0016`).
-- **`general` v5.0 (32-epoch scratch, Ep 28)** improves `-0.0096` over `v4.3` while remaining invariant under `±12 dB` input level shifts. Clean stems prefer the tighter `24 S1 + 8 S2` schedule, whereas DFNet3-denoised stems benefit from extended `48 S1 + 12 S2` regularization.
-- **Stage-2 micro-calibration ablation** (`3 ep`, `lr=1.2e-5`, reset optimizer, `55%` replay) reached `1.2197` on `general` in 1 epoch (beating the old 12-epoch higher-LR Stage 2 at `1.2231`).
+## Repository Structure
 
-## CLI Workflows
+```text
+configs/             Model architecture profiles (v1–v5) and declarative multi-stage experiment specs
+notebooks/           Reproducible interactive evaluation and Colab workflow notebooks
+src/voxglue/
+  benchmark.py       Multi-anchor held-out evaluation suite and ±12 dB level-invariance sweep
+  colab_ops.py       Remote training orchestration, monitoring, and artifact mirroring utilities
+  config.py          Typed YAML configuration and runtime pack manifest definitions
+  corpus_v3.py       Multitrack stem extraction, acoustic degradation, and feature shard builder
+  degradation.py     Room, microphone, dynamic range, and noise-suppression vocal degradations
+  dsp.py             Differentiable 48 kHz mixing console (DiffVoxConsole v5)
+  experiment.py      Declarative multi-stage training and checkpoint resumption runner
+  export.py          Static ONNX (opset 17) and Apple 27 CoreAI FP16 (.aimodel) exporters
+  features.py        50 Hz 171-dim ERB, F0, sibilance, and Mid/Side accompaniment extractor
+  losses.py          Multi-resolution spectral, loudness, masking, and modulation mixing losses
+  model_v5.py        VoxGlueFactoredMoENet (Orthogonal Factored Dynamics + Space MoE)
+  train_v3.py        Two-stage supervised + acoustic micro-calibration trainer with EMA
+tests/               Deterministic CPU unit, DSP covariance, and static export parity tests
+```
+
+## Installation and CLI Workflows
 
 ```bash
-# Train / resume a declarative multi-stage experiment
+# 1. Install package and development dependencies
+pip install -e ".[dev]"
+
+# 2. Run deterministic CPU unit and export-parity tests (no datasets downloaded)
+python -m pytest tests/ -q
+
+# 3. Execute or resume a declarative multi-stage training experiment
 voxglue-experiment --spec configs/experiments/v5_60ep_scratch.yaml
 
-# Watch & mirror Colab runs (plus passive queue-and-watch chaining)
-voxglue-colab watch --session voxglue --repo-dir . --spec configs/experiments/v5_60ep_scratch.yaml --mirror-dir <dir>
+# 4. Run the held-out benchmark and ±12 dB input level-invariance sweep
+voxglue-eval \
+  --config configs/voxglue_v5_dfnet3.yaml \
+  --checkpoint runs/dfnet3_v5_60ep/best.pt
 
-# Evaluate Issue #8 3-anchor benchmark + ±12 dB level-invariance sweep
-voxglue-eval --config configs/voxglue_v5_dfnet3.yaml --checkpoint runs/dfnet3_v5_60ep/best.pt
-
-# Export ONNX (opset 17) or Apple 27 CoreAI FP16 (.aimodel) pack
+# 5. Export static ONNX (opset 17) or Apple 27 CoreAI FP16 (.aimodel) artifacts
 voxglue-export \
   --config configs/voxglue_v5_dfnet3.yaml \
   --checkpoint runs/dfnet3_v5_60ep/best.pt \
@@ -65,12 +97,11 @@ voxglue-export \
   --format onnx
 ```
 
-On macOS 27 with `coreai-torch` installed, pass `--format aimodel` to emit an Apple 27 CoreAI FP16 bundle with `minOsVersion: "27.0"`.
+On macOS 27 with `coreai-torch` installed (`pip install -e ".[coreai]"`), pass `--format aimodel` to emit an Apple 27 `CoreAI` FP16 model bundle (`minOsVersion: "27.0"`).
 
-## Local CPU Smoke Test
+## Licensing
 
-```bash
-python -m pytest tests/
-```
+VoxGlue uses a dual-licensing model separating software source code from trained neural weights:
 
-All unit/smoke tests run on tiny synthetic tensors (`device="cpu"`) and never download datasets or train locally.
+- **Source Code** — Licensed under the [Apache License, Version 2.0](LICENSE).
+- **Pretrained Weights and Exported Model Packs** — Licensed under [CC BY-NC-SA 4.0](WEIGHTS_LICENSE.md) (`"nonCommercialOnly": true`) whenever trained on non-commercial research multitrack corpora (`MUSDB18`, `MUSDB18-HQ`, `MoisesDB`, or `MedleyDB`). Model weights and copyrighted audio are never committed to Git.
